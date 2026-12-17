@@ -83,7 +83,7 @@ sealed interface EngineEvent {
  * - 90 s staleness watchdog ticking every 10 s (any frame counts, heartbeats
  *   included; checks skipped while backgrounded);
  * - exponential backoff 1 s → 30 s + jitter, first
- *   retry immediate, attempt counter reset on every successful handshake;
+ *   retry immediate, short-lived handshake/EOF loops also back off;
  * - one silent token refresh per cycle on 401, costing no backoff attempt;
  * - [setLifecycleForeground]: backgrounding defers retries but keeps a live
  *   connection open (OS-imposed teardown grace is the caller's concern);
@@ -242,7 +242,15 @@ class SseEngine(
         var forceTokenRefresh = false
         while (coroutineContext.isActive) {
             publishState(sub, ConnectionState.Phase.Connecting)
-            val token = tokenProvider.freshToken(forceTokenRefresh)
+            val token = try {
+                tokenProvider.freshToken(forceTokenRefresh)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: java.io.IOException) {
+                // A transport failure before open must not end the job that
+                // listens for manual retry and network changes.
+                null
+            }
             forceTokenRefresh = false
             if (token == null) {
                 publishState(sub, ConnectionState.Phase.Backoff)
@@ -254,8 +262,11 @@ class SseEngine(
             publishState(sub, ConnectionState.Phase.Backoff)
 
             if (outcome.handshakeReached) {
-                // "Reset the attempt counter to 0 on every successful open."
-                attempt = 0
+                // A proxy can accept the handshake and immediately close
+                // every stream. One fast retry is enough until a socket lasts.
+                if (nowMs() - outcome.connectedAtMs >= ReconnectPolicy.STABLE_CONNECTION_MS) {
+                    attempt = 0
+                }
                 authRetriedThisCycle = false
             }
             if (outcome.failureCode == 401 && !authRetriedThisCycle) {
@@ -294,6 +305,7 @@ class SseEngine(
 
     private class AttemptState {
         @Volatile var handshakeReached = false
+        @Volatile var connectedAtMs = 0L
         @Volatile var lastActivityAtMs = 0L
         @Volatile var failureCode: Int? = null
     }
@@ -400,6 +412,7 @@ class SseEngine(
             if (data?.status != "connected") {
                 return
             }
+            state.connectedAtMs = state.lastActivityAtMs
             state.handshakeReached = true
             publishState(sub, ConnectionState.Phase.Connected)
             sub.events.emit(EngineEvent.Handshake(data.subscriptionId, resumeVerdict(data.resume)))

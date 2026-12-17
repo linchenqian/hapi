@@ -75,6 +75,15 @@ export const MetadataSchema = z.object({
     // 原始 Codex thread id。导入 Codex 历史后，HAPI 会 fork 出自己的续写 thread；
     // codexSessionId 保存 fork 后的 thread，codexSourceSessionId 保留来源 thread 便于同步/展示。
     codexSourceSessionId: z.string().optional(),
+    // Read-only native desktop catalog mirror. No execution is started by sync.
+    codexDesktop: z.object({
+        sessionId: z.string().optional(),
+        title: z.string(),
+        archived: z.boolean(),
+        modifiedAt: z.number(),
+        createdAt: z.number(),
+        hasUserEvents: z.boolean()
+    }).optional(),
     geminiSessionId: z.string().optional(),
     opencodeSessionId: z.string().optional(),
     grokSessionId: z.string().optional(),

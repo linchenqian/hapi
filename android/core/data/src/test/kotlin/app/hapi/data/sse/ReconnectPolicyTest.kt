@@ -49,6 +49,8 @@ class ReconnectPolicyTest {
     @Test
     fun `constants pin the contract values`() {
         assertEquals(10_000L, ReconnectPolicy.CONNECT_TIMEOUT_MS)
+        assertEquals(5_000L, ReconnectPolicy.SOCKET_CONNECT_TIMEOUT_MS)
+        assertTrue(ReconnectPolicy.SOCKET_CONNECT_TIMEOUT_MS < ReconnectPolicy.CONNECT_TIMEOUT_MS)
         assertEquals(90_000L, ReconnectPolicy.STALE_MS)
         assertEquals(45_000L, ReconnectPolicy.RESUME_STALE_MS)
         assertEquals(10_000L, ReconnectPolicy.WATCHDOG_TICK_MS)

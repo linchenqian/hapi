@@ -24,6 +24,27 @@ it('also bounds stalled subscriber writes by bytes', () => {
 import { VisibilityTracker } from '../visibility/visibilityTracker'
 
 describe('SSEManager namespace filtering', () => {
+    it('bounds blocked heartbeats and closes only the stalled stream', async () => {
+        const manager = new SSEManager(5, new VisibilityTracker())
+        let attempts = 0
+        let good = 0
+        let resolveClosed!: () => void
+        const closed = new Promise<void>(resolve => { resolveClosed = resolve })
+        manager.subscribe({ id: 'slow', namespace: 'n', send() {},
+            sendHeartbeat() { attempts++; return new Promise<void>(() => {}) },
+            close: resolveClosed })
+        manager.subscribe({ id: 'healthy', namespace: 'n', send() {}, sendHeartbeat() { good++ } })
+        try {
+            await closed
+            expect(attempts).toBe(1)
+            expect(good).toBeGreaterThan(1)
+            expect(manager.hasSubscription('slow')).toBe(false)
+            expect(manager.hasSubscription('healthy')).toBe(true)
+        } finally {
+            manager.stop()
+        }
+    })
+
     it('routes events to matching namespace', () => {
         const manager = new SSEManager(0, new VisibilityTracker())
         const receivedAlpha: SyncEvent[] = []
@@ -132,8 +153,17 @@ describe('SSEManager namespace filtering', () => {
             }
         }
 
+        manager.subscribe({
+            id: 'gone',
+            namespace: 'alpha',
+            all: true,
+            visibility: 'visible',
+            send() { throw new Error('closed socket') },
+            sendHeartbeat() {}
+        })
         const delivered = await manager.sendToast('alpha', toastEvent)
 
+        expect(manager.hasSubscription('gone')).toBe(false)
         expect(delivered).toBe(1)
         expect(received).toHaveLength(1)
         expect(received[0]?.id).toBe('visible')

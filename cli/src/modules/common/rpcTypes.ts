@@ -1,4 +1,5 @@
 import type { AgentFlavor } from '@hapi/protocol'
+import type { CodexDesktopLease } from '@hapi/protocol/codexDesktopLease'
 import type { CopilotAgentMode } from '@hapi/protocol'
 
 export interface SpawnSessionOptions {
@@ -11,6 +12,7 @@ export interface SpawnSessionOptions {
     // (adopt-stub create/getOrCreate) — must NOT take the reopen path.
     reservedSessionId?: string
     resumeSessionId?: string
+    codexDesktopLease?: CodexDesktopLease
     approvedNewDirectoryCreation?: boolean
     agent?: AgentFlavor
     model?: string

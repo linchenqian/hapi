@@ -14,6 +14,13 @@ object ReconnectPolicy {
     /** An attempt that has not completed the handshake in 10 s is hung — abandon it. */
     const val CONNECT_TIMEOUT_MS: Long = 10_000
 
+    /** Avoid resetting backoff on a succession of handshake-only connections. */
+    const val STABLE_CONNECTION_MS: Long = 5_000
+
+    /** Per-address TCP timeout must leave room for another address and TLS
+     * within the whole-handshake deadline (e.g. a blackholed first route). */
+    const val SOCKET_CONNECT_TIMEOUT_MS: Long = 5_000
+
     /** No frames of any kind (heartbeat included) for 90 s ⇒ tear down and reconnect. */
     const val STALE_MS: Long = 90_000
 
@@ -34,7 +41,7 @@ object ReconnectPolicy {
 
     /**
      * Delay before retry number `attempt` (0-based count of consecutive
-     * failures so far, reset to 0 on every successful handshake):
+     * failures so far, reset after a stable connection):
      *
      * - attempt 0 → 0 ms exponential part (first retry is immediate, jitter only);
      * - attempt n ≥ 1 → `min(30000, 1000 · 2^(n-1))`;

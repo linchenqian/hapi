@@ -46,7 +46,8 @@ class TestResizeObserver {
     disconnect() {}
 }
 
-function renderThread(onViewModeChange = vi.fn(), unseenCount = 0) {
+function renderThread(onViewModeChange = vi.fn(), unseenCount = 0, initialError: string | null = null) {
+    const onRefresh = vi.fn()
     const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } }
     })
@@ -59,17 +60,17 @@ function renderThread(onViewModeChange = vi.fn(), unseenCount = 0) {
                     sessionId="mobile-scroll-session"
                     metadata={null}
                     disabled={false}
-                    onRefresh={vi.fn()}
+                    onRefresh={onRefresh}
                     onViewModeChange={onViewModeChange}
                     isSyncingTail={false}
-                    messagesWarning={null}
+                    messagesWarning={initialError}
                     hasMoreMessages={false}
                     isLoadingMoreMessages={false}
                     onLoadMore={vi.fn().mockResolvedValue({ status: 'exhausted' })}
                     onCancelLoadMore={vi.fn()}
                     unseenCount={unseenCount}
-                    rawMessagesCount={1}
-                    normalizedMessagesCount={1}
+                    rawMessagesCount={initialError ? 0 : 1}
+                    normalizedMessagesCount={initialError ? 0 : 1}
                     messagesVersion={1}
                     historyVersion={0}
                     forceScrollToken={forceScrollToken}
@@ -95,6 +96,7 @@ function renderThread(onViewModeChange = vi.fn(), unseenCount = 0) {
     return {
         ...result,
         viewport,
+        onRefresh,
         onViewModeChange,
         rerenderThread: (forceScrollToken: number) => result.rerender(renderHappyThread(forceScrollToken))
     }
@@ -140,6 +142,13 @@ afterEach(() => {
 })
 
 describe('mobile initial scroll settling', () => {
+    it('lets an empty thread retry without displaying a raw gateway error body', () => {
+        const { viewport, onRefresh } = renderThread(vi.fn(), 0, 'HTTP 502: <html>Gateway diagnostic</html>')
+        expect(viewport.textContent).not.toContain('Gateway diagnostic')
+        fireEvent.click(viewport.querySelector('[role="status"] button')!)
+        expect(onRefresh).toHaveBeenCalledTimes(1)
+    })
+
     it('checks the final keyboard position before clearing intent at scrollend', () => {
         const { container, viewport } = renderThread()
         const sentinel = container.querySelector('.chat-scroll-content > [aria-hidden="true"]')!

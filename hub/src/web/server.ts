@@ -233,7 +233,9 @@ function createWebApp(options: {
 }): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
 
-    app.use('*', logger())
+    // EventSource authenticates through the query string. Never log it
+    // (or file paths, pairing parameters, etc.) on either request or response.
+    app.use('*', logger(line => console.log(line.replace(/\?\S*/g, ''))))
 
     const configuration = getConfiguration()
     const corsOrigins = options.corsOrigins ?? configuration.corsOrigins

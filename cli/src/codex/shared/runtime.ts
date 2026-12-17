@@ -14,6 +14,7 @@ import { codexHome, saveRuntime, runtimeDirectory, runtimeAuthHash, findColdBind
 import { startCodexGateway, record, string, type Envelope } from './gateway';
 import { resolveSharedCodex, sharedLaunchConfig, initializeSharedClient, checkSharedCapabilities, takeReservedSessionId, type SharedLaunchOptions } from './launch';
 import { SharedCodexRoot } from './root';
+import { consumeDesktopTakeover, DESKTOP_WRITER_CONFLICT, isDesktopWriterConflict, releaseDesktopWriter } from './desktopTakeover';
 
 export type RuntimeReady = { sessionId: string; runtime: CodexRuntimeRecord };
 type Reservation = { root: SharedCodexRoot; resumeId?: string };
@@ -41,6 +42,9 @@ async function freePort(): Promise<number> {
 /** One ordinary CLI execution owns one private engine, with concurrent frontends. */
 export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (ready: RuntimeReady) => void, abortSignal?: AbortSignal): Promise<void> {
     abortSignal?.throwIfAborted();
+    if (options.codexDesktopLease && (options.startedBy !== 'runner' || !options.resumeSessionId || !options.existingSessionId)) {
+        throw new Error('Desktop handoff requires a Runner-owned existing root');
+    }
     const command = resolveSharedCodex();
     const launch = sharedLaunchConfig(options, options.workingDirectory ?? process.cwd());
     const id = randomUUID();
@@ -60,6 +64,9 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
     let stopping = false;
     let failure: unknown;
     let shutdownPromise: Promise<void> | undefined;
+    let idleTimer: ReturnType<typeof setInterval> | undefined;
+    let idleChecking = false;
+    let idleHandoff = false;
     let startup: Promise<void> = Promise.resolve();
     const operations = new Set<Promise<unknown>>();
     const assertRunning = () => { if (stopping) throw new Error('Codex execution is stopping'); };
@@ -117,6 +124,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
     const shutdown = (error?: unknown): Promise<void> => {
         if (shutdownPromise) return shutdownPromise;
         stopping = true; failure = error;
+        clearInterval(idleTimer);
         if (error) logger.debug('[Codex shared] runtime stopped', error);
         control.setTransportAbandonedHandler(null);
         for (const root of prepared) root.stopAccepting();
@@ -146,7 +154,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
             failure ??= error;
             logger.debug('[Codex shared] shutdown', error);
         }).finally(async () => {
-            await Promise.allSettled([...prepared].map(root => root.close(ending.has(root))));
+            await Promise.allSettled([...prepared].map(root => root.close(ending.has(root), idleHandoff)));
             await rm(sockets, { recursive: true, force: true }).catch(error => logger.debug('[Codex shared] socket cleanup', error));
             finish();
         });
@@ -171,7 +179,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         assertRunning();
         const shared = { flavor: 'codex', startedBy: options.startedBy ?? 'terminal', workingDirectory: cwd,
             exportSessionEnv: false, reportStarted: false, metadataOverrides: { capabilities: {
-                terminal: true,
+                terminal: !options.codexDesktopLease,
                 concurrentClients: true,
                 ...(existingSessionId ? { conversationHistory: undefined } : {})
             },
@@ -191,7 +199,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                 agentState: { controlledByUser: false },
             });
         const root = new SharedCodexRoot(bootstrap, { directory: join(runtimeDirectory(), 'queues'), generation: id, endpoint: upstream, token: upstreamToken,
-            settingsFor: threadId => nativeSettings.get(threadId), create, end });
+            settingsFor: threadId => nativeSettings.get(threadId), create, end, desktopLease: Boolean(options.codexDesktopLease) });
         prepared.add(root);
         try { assertRunning(); await root.prepare(); assertRunning(); return root; }
         catch (error) { await root.close(!stopping && !existingSessionId); prepared.delete(root); throw error; }
@@ -231,6 +239,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         await notifyRunnerSessionStarted(root.session.sessionId, { ...(root.session.getMetadata() ?? root.bootstrap.metadata), hostStartMarker: root.bootstrap.metadata.hostStartMarker });
     };
     const create = (method: 'thread/start' | 'thread/fork', params: Record<string, unknown>, parent?: SharedCodexRoot, initialOptions?: SharedLaunchOptions): Promise<SharedCodexRoot> => operation(async () => {
+        if (options.codexDesktopLease) throw new Error('Desktop handoff is single-root; start or fork in a separate execution');
         const root = await prepare(string(params.cwd) ?? launch.cwd, undefined, parent);
         let nativeSucceeded = false;
         try {
@@ -250,6 +259,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
     });
     const key = (connection: string, request: Envelope) => `${connection}:${typeof request.id}:${request.id}`;
     const before = (request: Envelope, connection: string): Promise<Envelope> => operation(async () => {
+        if (options.codexDesktopLease) throw new Error('Temporary desktop handoff does not admit native terminal clients');
         const params = record(request.params);
         if (['thread/revert', 'thread/rollback'].includes(request.method ?? '')) {
             throw new Error('In-place rewind is unavailable with concurrent HAPI clients. Use /fork or Fork at message instead.');
@@ -350,7 +360,10 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                 const sid = string(record(params).sessionId); const root = [...roots.values()].find(root => root.session.sessionId === sid);
                 if (!root) throw new Error('Shared session not found');
                 if (method === 'hapi/stopSession') { await end(root); return { stopped: true }; }
-                if (method === 'hapi/attach') return { threadId: root.threadId };
+                if (method === 'hapi/attach') {
+                    if (options.codexDesktopLease) throw new Error('This desktop handoff is temporary; use the desktop after the current round finishes');
+                    return { threadId: root.threadId };
+                }
                 throw new Error('Unknown runtime control');
             }) } });
         if (stopping) { await gateway.close(); assertRunning(); }
@@ -376,22 +389,47 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                 await reserveRecord(root, threadId); return root;
             });
             const params = root.config({ ...launch.threadParams, threadId, excludeTurns: true });
+            const grant = options.codexDesktopLease?.takeover;
+            if (grant) await consumeDesktopTakeover(join(runtimeDirectory(), 'desktop-takeovers'), grant);
+            const resume = async () => {
+                try { return record(await root.client.request('thread/resume', params)); }
+                catch (error) {
+                    // Only retry an explicit archive rejection. Never repeat a
+                    // transport failure whose native outcome may be unknown.
+                    if (!options.existingSessionId || !(error instanceof Error)
+                        || !error.message.startsWith(`session ${threadId} is archived.`)) throw error;
+                    await root.client.request('thread/unarchive', { threadId });
+                    return record(await root.client.request('thread/resume', params));
+                }
+            };
             let response: Record<string, unknown>;
             try {
-                response = record(await root.client.request('thread/resume', params));
+                response = await resume();
             } catch (error) {
-                // Reopening a HAPI binding also restores its native archive.
-                // Only retry an explicit archived rejection, never a transport
-                // failure whose resume outcome may be unknown.
-                if (!options.existingSessionId || !(error instanceof Error)
-                    || !error.message.startsWith(`session ${threadId} is archived.`)) throw error;
-                await root.client.request('thread/unarchive', { threadId });
-                response = record(await root.client.request('thread/resume', params));
+                if (isDesktopWriterConflict(error)) {
+                    if (!grant) throw new Error(`${DESKTOP_WRITER_CONFLICT}: Desktop Codex owns this thread. Confirm force takeover to release its shared background process.`);
+                    if (stopping || !server?.pid || grant.expiresAt <= Date.now()) throw new Error('Desktop takeover confirmation expired or execution stopped');
+                    await releaseDesktopWriter(threadId, home, server.pid, { shouldContinue: () => !stopping && grant.expiresAt > Date.now() });
+                    assertRunning();
+                    response = await resume();
+                } else throw error;
             }
             await bind(root, response, false, options);
         } else root = await create('thread/start', { ...launch.threadParams, cwd: launch.cwd }, undefined, options);
         assertRunning();
         onReady?.({ sessionId: root.session.sessionId, runtime });
+        if (options.codexDesktopLease) {
+            idleTimer = setInterval(() => {
+                if (stopping || idleChecking || roots.size !== 1 || reservations.size || operations.size || gateway?.connectionCount()) return;
+                idleChecking = true;
+                void root.sealDesktopIdleRelease().then(async sealed => {
+                    if (!sealed) return;
+                    idleHandoff = true;
+                    await shutdown();
+                }).catch(error => logger.debug('[Codex desktop handoff] idle proof unavailable; retaining ownership', error))
+                    .finally(() => { idleChecking = false; });
+            }, 2_000);
+        }
     })();
     void startup.catch(error => { if (!stopping) void shutdown(error); });
     if (abortSignal?.aborted) void shutdown();

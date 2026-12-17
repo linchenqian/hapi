@@ -77,6 +77,11 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.io.OutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 
 /** Raw generated-image payload (`GET /api/sessions/:id/generated-images/:imageId`). */
 class GeneratedImage(
@@ -632,6 +637,29 @@ class HapiApi internal constructor(
             )
         }
     }
+
+    /** Stream generated files through the existing authenticated endpoint.
+     * The caller owns the output; never buffer an APK into an image decoder. */
+    suspend fun downloadGeneratedMedia(sessionId: String, imageId: String, output: OutputStream): Long =
+        withContext(Dispatchers.IO) {
+            val target = url("api", "sessions", sessionId, "generated-images", imageId).build()
+            imageClient.newCall(Request.Builder().url(target).build()).await().use { response ->
+                if (!response.isSuccessful) throw ApiError.from(response.code, response.body?.string().orEmpty())
+                val body = response.body ?: throw IOException("Missing media response")
+                body.byteStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                        total += count
+                    }
+                    total
+                }
+            }
+        }
 
     // ------------------------------------------------------------ uploads --
 

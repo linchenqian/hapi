@@ -2,6 +2,7 @@ package app.hapi.protocol.window
 
 import app.hapi.protocol.wire.OptionalField
 import app.hapi.protocol.wire.isUserMessage
+import app.hapi.protocol.wire.objOrNull
 import kotlin.math.abs
 
 /**
@@ -35,7 +36,7 @@ object MessageMerge {
      *   same `localId`, inheriting its client `status` (when the server row
      *   has none) and any locally-known numeric `invokedAt`;
      * - fallback: an optimistic row already `sent` is dropped when a server
-     *   user message sits within 10 s of the same position;
+     *   echo without a localId matches its payload within 10 s;
      * - stable sort by [comparator].
      */
     fun mergeMessages(existing: List<WindowMessage>, incoming: List<WindowMessage>): List<WindowMessage> {
@@ -77,7 +78,13 @@ object MessageMerge {
             for (message in merged) {
                 val localId = message.localId ?: continue
                 if (!message.isOptimistic || localId !in incomingStoredLocalIds) continue
-                message.status?.let { optimisticStatusByLocalId[localId] = it }
+                // A stored echo proves acceptance even if the HTTP reply was lost.
+                message.status?.let {
+                    optimisticStatusByLocalId[localId] = when (it) {
+                        MessageStatus.Failed, MessageStatus.Sending -> MessageStatus.Sent
+                        else -> it
+                    }
+                }
                 if (message.wire.invokedAt is OptionalField.Present) {
                     optimisticInvokedAtByLocalId[localId] = message.invokedAtOrNull
                 }
@@ -106,8 +113,12 @@ object MessageMerge {
         }
 
         val optimisticMessages = merged.filter { it.isOptimistic }
+        if (optimisticMessages.isEmpty()) return merged.sortedWith(comparator)
         val nonOptimisticMessages = merged.filter { !it.isOptimistic }
         val result = nonOptimisticMessages.toMutableList()
+        val existingIds = existing.mapTo(HashSet()) { it.id }
+        val echoes = incoming.filter { it.localId == null && it.wire.isUserMessage && it.id !in existingIds }
+            .distinctBy { it.id }.toMutableList()
 
         for (optimistic in optimisticMessages) {
             if (optimistic.status == MessageStatus.Sent) {
@@ -115,11 +126,15 @@ object MessageMerge {
                 // ack can attach invokedAt long after createdAt, and matching
                 // on createdAt alone would render duplicates.
                 val optimisticTime = optimistic.invokedAtOrNull ?: optimistic.createdAt
-                val hasServerUserMessage = nonOptimisticMessages.any { message ->
-                    message.wire.isUserMessage
-                        && abs((message.invokedAtOrNull ?: message.createdAt) - optimisticTime) < 10_000
+                val payload = optimistic.wire.content.objOrNull?.get("content").objOrNull
+                val echo = echoes.indexOfFirst { message ->
+                    payload != null && payload == message.wire.content.objOrNull?.get("content")
+                        && abs(message.positionAt - optimisticTime) < 10_000
                 }
-                if (hasServerUserMessage) continue
+                if (echo >= 0) {
+                    echoes.removeAt(echo)
+                    continue
+                }
             }
             result.add(optimistic)
         }

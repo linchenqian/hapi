@@ -1,4 +1,5 @@
 import type { DecryptedMessage } from '@/types/api'
+import { isObject } from '@hapi/protocol'
 import { randomId } from '@/lib/randomId'
 
 export function makeClientSideId(prefix: string): string {
@@ -24,6 +25,20 @@ export function isQueuedForInvocation(msg: DecryptedMessage): boolean {
 
 function isOptimisticMessage(msg: DecryptedMessage): boolean {
     return Boolean(msg.localId && msg.id === msg.localId)
+}
+
+// Only legacy user echoes without localId need content matching. Use actual
+// attachment ids, not filenames (a preview URL may be client-only).
+function legacyEchoKey(message: DecryptedMessage): string | null {
+    if (!isUserMessage(message) || !isObject(message.content)) return null
+    const content = message.content.content
+    if (!isObject(content) || content.type !== 'text' || typeof content.text !== 'string') return null
+    const files = content.attachments ?? []
+    if (!Array.isArray(files) || files.some(file => !isObject(file) || typeof file.id !== 'string' || !file.id)) {
+        return null
+    }
+    if (!content.text && files.length === 0) return null
+    return JSON.stringify([content.text, files.map(file => file.id), message.scheduledAt ?? null])
 }
 
 function compareMessages(a: DecryptedMessage, b: DecryptedMessage): number {
@@ -147,7 +162,7 @@ export function mergeMessages(existing: DecryptedMessage[], incoming: DecryptedM
                     // message is delivered immediately — e.g. steered into the active
                     // turn — so its server echo arrives pre-invoked; inheriting 'queued'
                     // would pin the queued clock on an already-delivered message.
-                    if (optimisticStatus !== 'queued' || msg.invokedAt == null) {
+                    if (optimisticStatus !== 'failed' && (optimisticStatus !== 'queued' || msg.invokedAt == null)) {
                         update.status = optimisticStatus
                     }
                 }
@@ -179,24 +194,31 @@ export function mergeMessages(existing: DecryptedMessage[], incoming: DecryptedM
         }
     }
 
-    // Fallback: if an optimistic message was marked as sent but we didn't get a localId echo,
-    // drop it when a server user message appears close in time.
+    // Do not let a message from another client (even identical text) remove
+    // a nearby send with a different id. Each new legacy echo can match at
+    // most once; REST replays of the same row cannot eat a second prompt.
     const optimisticMessages = merged.filter((m) => isOptimisticMessage(m))
     const nonOptimisticMessages = merged.filter((m) => !isOptimisticMessage(m))
     const result: DecryptedMessage[] = [...nonOptimisticMessages]
+    const knownIds = optimisticMessages.length ? new Set(existing.map(message => message.id)) : null
+    const legacyEchoes = knownIds
+        ? nonOptimisticMessages.filter(message => !message.localId && !knownIds.has(message.id) && isUserMessage(message))
+        : []
 
     for (const optimistic of optimisticMessages) {
-        if (optimistic.status === 'sent') {
+        if (optimistic.status === 'sent' && legacyEchoes.length > 0) {
             // Compare by the position key (invokedAt ?? createdAt). A late ack can
             // attach `invokedAt` long after `createdAt`, so the optimistic copy and
             // the server echo end up at the same byPosition slot — using
             // `createdAt` alone misses that match and renders both as duplicates.
             const optimisticTime = optimistic.invokedAt ?? optimistic.createdAt
-            const hasServerUserMessage = nonOptimisticMessages.some((m) =>
-                isUserMessage(m) &&
-                Math.abs((m.invokedAt ?? m.createdAt) - optimisticTime) < 10_000
+            const key = legacyEchoKey(optimistic)
+            const index = legacyEchoes.findIndex((m) =>
+                key !== null && Math.abs((m.invokedAt ?? m.createdAt) - optimisticTime) < 10_000
+                && legacyEchoKey(m) === key
             )
-            if (hasServerUserMessage) {
+            if (index >= 0) {
+                legacyEchoes.splice(index, 1)
                 continue
             }
         }

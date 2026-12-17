@@ -135,7 +135,6 @@ class TokenAuthenticator(
             return null // transient: no terminal event
         }
         response.use {
-            val text = it.body?.string().orEmpty()
             if (it.code == 401) {
                 rejectedAccessToken = credentials.accessToken
                 authEvents?.onAuthTerminal(hubUrl, AuthTerminalReason.ACCESS_TOKEN_REJECTED)
@@ -143,7 +142,9 @@ class TokenAuthenticator(
             }
             if (!it.isSuccessful) return null // transient (5xx): no terminal event
             val auth = try {
-                HapiJson.decodeFromString<AuthResponse>(text)
+                // Headers can arrive just before a route change. Reading the
+                // body can still fail; keep the credentials and allow a retry.
+                HapiJson.decodeFromString<AuthResponse>(it.body?.string().orEmpty())
             } catch (_: Exception) {
                 return null
             }

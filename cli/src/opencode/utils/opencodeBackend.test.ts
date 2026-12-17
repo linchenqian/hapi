@@ -229,6 +229,7 @@ describe('parseLsofListeners', () => {
 describe('listLoopbackListeners', () => {
     it('parses ss output on linux', async () => {
         const listeners = await listLoopbackListeners({
+            platform: 'linux',
             execImpl: async (command, args) => {
                 expect(command).toBe('ss');
                 expect(args).toEqual(['-tln']);
@@ -251,11 +252,15 @@ describe('listLoopbackListeners', () => {
     });
 
     it('returns empty set when both commands fail', async () => {
+        const calls: string[] = [];
         const listeners = await listLoopbackListeners({
-            execImpl: async () => {
+            platform: 'linux',
+            execImpl: async command => {
+                calls.push(command);
                 throw new Error('no ss, no lsof');
             }
         });
+        expect(calls).toEqual(['ss', 'lsof']);
         expect(listeners.size).toBe(0);
     });
 });

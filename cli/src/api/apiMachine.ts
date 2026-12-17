@@ -68,6 +68,9 @@ import {
 import type { SpawnSessionOptions, SpawnSessionResult } from '../modules/common/rpcTypes'
 import { applyVersionedAck } from './versionedUpdate'
 import { archiveLocalCodexSession, listLocalCodexSessionSummaries, listLocalCodexSessionsWithMessagesByIds } from '../modules/common/codexSessions'
+import { readCodexDesktopCatalog, catalogRevision } from '../modules/common/codexDesktopCatalog'
+import { readCodexHistoryPage } from '../modules/common/codexHistoryPage'
+import { ReadCodexHistoryPageRequestSchema, type ReadCodexHistoryPageResponse } from '@hapi/protocol/apiTypes'
 import { listLocalPiSessionSummaries, listLocalPiSessionsWithMessagesByIds } from '../modules/common/piSessions'
 import { buildSocketIoExtraHeaderOptions } from './hubExtraHeaders'
 import { collectMachineHealth } from '@/utils/machineHealth'
@@ -368,6 +371,20 @@ export class ApiMachineClient {
                 const requestedIds = parsed.data.sessionIds
                     ? new Set(parsed.data.sessionIds)
                     : null
+                if (parsed.data.catalogOnly) {
+                    if (requestedIds) return { success: false, error: 'Catalog reads cannot request transcript messages' }
+                    try {
+                        const catalog = []
+                        for (const session of await readCodexDesktopCatalog()) {
+                            if (await this.isLocalSessionWithinWorkspaceRoots(session)) catalog.push(session)
+                        }
+                        const revision = catalogRevision(catalog)
+                        const unchanged = revision === parsed.data.catalogRevision
+                        return { success: true, sessions: unchanged ? [] : catalog, catalogRevision: revision, unchanged }
+                    } catch {
+                        return { success: false, error: 'Native Codex session index is temporarily unavailable' }
+                    }
+                }
                 const allSessions = requestedIds
                     ? listLocalCodexSessionsWithMessagesByIds(requestedIds)
                     : listLocalCodexSessionSummaries()
@@ -378,6 +395,21 @@ export class ApiMachineClient {
                     }
                 }
                 return { success: true, sessions }
+            }
+        )
+
+        this.rpcHandlerManager.registerHandler<unknown, ReadCodexHistoryPageResponse>(
+            RPC_METHODS.ReadCodexHistoryPage,
+            async params => {
+                const parsed = ReadCodexHistoryPageRequestSchema.safeParse(params)
+                if (!parsed.success) return { success: false, error: 'Invalid native history request' }
+                try {
+                    const source = (await readCodexDesktopCatalog()).find(row => row.id === parsed.data.sessionId)
+                    if (!source || !await this.isLocalSessionWithinWorkspaceRoots(source)) {
+                        return { success: false, error: 'Native history is not available within workspace roots' }
+                    }
+                    return readCodexHistoryPage(source, parsed.data)
+                } catch { return { success: false, error: 'Native history is temporarily unavailable' } }
             }
         )
 
@@ -457,7 +489,7 @@ export class ApiMachineClient {
 
     setRPCHandlers({ spawnSession, stopSession, requestShutdown }: MachineRpcHandlers): void {
         this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnHappySession, async (params: any) => {
-            const { directory, sessionId, existingSessionId, reservedSessionId, resumeSessionId, machineId, approvedNewDirectoryCreation, agent, model, effort, modelReasoningEffort, yolo, permissionMode, serviceTier, collaborationMode, copilotAgentMode, token, sessionType, worktreeName, startingMode, forkSession } = params || {}
+            const { directory, sessionId, existingSessionId, reservedSessionId, resumeSessionId, codexDesktopLease, machineId, approvedNewDirectoryCreation, agent, model, effort, modelReasoningEffort, yolo, permissionMode, serviceTier, collaborationMode, copilotAgentMode, token, sessionType, worktreeName, startingMode, forkSession } = params || {}
 
             if (!directory) {
                 throw new Error('Directory is required')
@@ -480,6 +512,7 @@ export class ApiMachineClient {
                 existingSessionId,
                 reservedSessionId,
                 resumeSessionId,
+                codexDesktopLease,
                 machineId,
                 approvedNewDirectoryCreation,
                 agent,

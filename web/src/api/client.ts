@@ -436,7 +436,9 @@ export class ApiClient {
 
         const qs = params.toString()
         const url = `/api/sessions/${encodeURIComponent(sessionId)}/messages${qs ? `?${qs}` : ''}`
-        return await this.request<MessagesResponse>(url)
+        // A half-open connection after network changes must not block all
+        // future tail syncs behind an unresolved fetch.
+        return await this.request<MessagesResponse>(url, { signal: AbortSignal.timeout?.(30_000) })
     }
 
     async getGitStatus(sessionId: string): Promise<GitCommandResponse> {
@@ -532,13 +534,13 @@ export class ApiClient {
         })
     }
 
-    async resumeSession(sessionId: string, opts?: { permissionMode?: string }): Promise<string> {
+    async resumeSession(sessionId: string, opts?: { permissionMode?: string; forceDesktopTakeover?: boolean }): Promise<string> {
         const response = await this.request<{ sessionId: string }>(
             `/api/sessions/${encodeURIComponent(sessionId)}/resume`,
             {
                 method: 'POST',
-                ...(opts?.permissionMode !== undefined && {
-                    body: JSON.stringify({ permissionMode: opts.permissionMode })
+                ...(opts !== undefined && {
+                    body: JSON.stringify(opts)
                 })
             }
         )
@@ -576,6 +578,7 @@ export class ApiClient {
             `/api/sessions/${encodeURIComponent(sessionId)}/messages/queued-state`,
             {
                 method: 'POST',
+                signal: AbortSignal.timeout?.(15_000),
                 body: JSON.stringify({ localIds })
             }
         )

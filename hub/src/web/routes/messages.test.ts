@@ -74,6 +74,7 @@ function createApp(opts: {
         cancelQueuedMessage: async () => ({ status: 'cancelled' }),
         steerQueuedMessage: opts.steerQueuedMessage ?? (async () => ({ status: 'failed', error: 'Steer failed', localId: null })),
         getMessagesPage,
+        getConversationPage: async (id: string, options: Parameters<GetMessagesPage>[1]) => getMessagesPage(id, options),
     } as unknown as SyncEngine
 
     const app = new Hono<WebAppEnv>()

@@ -208,6 +208,9 @@ export function useSendMessage(
     const [isResolving, setIsResolving] = useState(false)
     const [sendSettlement, setSendSettlement] = useState<SendMessageSettlement | null>(null)
     const resolveGuardRef = useRef(false)
+    // React Query publishes isPending on the next render. Block double taps
+    // and parallel keyboard submissions in the intervening tick too.
+    const postingRef = useRef(false)
     const isSessionThinkingRef = useRef(options?.isSessionThinking ?? false)
     isSessionThinkingRef.current = options?.isSessionThinking ?? false
 
@@ -216,14 +219,25 @@ export function useSendMessage(
             if (!api) {
                 throw new Error('API unavailable')
             }
-            await api.sendMessage(
-                input.sessionId,
-                input.text,
-                input.localId,
-                input.attachments,
-                input.scheduledAt,
-                input.deliveryMode,
-            )
+            try {
+                await api.sendMessage(
+                    input.sessionId,
+                    input.text,
+                    input.localId,
+                    input.attachments,
+                    input.scheduledAt,
+                    input.deliveryMode,
+                )
+            } catch (error) {
+                // A stored SSE echo or consumption timestamp for this exact
+                // localId proves acceptance, even if the POST reply was lost.
+                // Removing that row and restoring the draft invites duplicates.
+                const row = findMessageByLocalId(input.sessionId, input.localId)
+                if (!row || (row.id === input.localId && row.invokedAt == null)) throw error
+            }
+        },
+        onSettled: () => {
+            postingRef.current = false
         },
         onMutate: async (input) => {
             const successStatus = isSessionThinkingRef.current ? 'queued' as const : 'sent' as const
@@ -290,7 +304,7 @@ export function useSendMessage(
             haptic.notification('error')
             return false
         }
-        if (mutation.isPending || resolveGuardRef.current) {
+        if (mutation.isPending || resolveGuardRef.current || postingRef.current) {
             options?.onBlocked?.('pending')
             return false
         }
@@ -347,6 +361,7 @@ export function useSendMessage(
                 setIsResolving(false)
             }
         }
+        postingRef.current = true
         mutation.mutate({
             sessionId: targetSessionId,
             text,
@@ -370,22 +385,25 @@ export function useSendMessage(
             haptic.notification('error')
             return false
         }
-        if (mutation.isPending || resolveGuardRef.current) {
+        if (mutation.isPending || resolveGuardRef.current || postingRef.current) {
             options?.onBlocked?.('pending')
             return false
         }
 
         const message = findMessageByLocalId(sessionId, localId)
-        if (!message?.originalText) return false
+        if (!message || message.status !== 'failed' || message.id !== localId || message.invokedAt != null) return false
+        const attachments = getMessageAttachments(message)
+        if (!message.originalText && !attachments?.length) return false
 
         updateMessageStatus(sessionId, localId, 'sending')
 
+        postingRef.current = true
         mutation.mutate({
             sessionId,
-            text: message.originalText,
+            text: message.originalText ?? '',
             localId,
             createdAt: message.createdAt,
-            attachments: getMessageAttachments(message),
+            attachments,
             scheduledAt: message.scheduledAt ?? null,
             deliveryMode: getRetryDeliveryMode(getMessageDeliveryMode(message)),
         })

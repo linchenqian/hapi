@@ -253,6 +253,20 @@ export function createCliRoutes(getSyncEngine: () => SyncEngine | null): Hono<Cl
         return c.json({ ok: true, sessionId: result.sessionId })
     })
 
+    app.post('/sessions/:id/desktop-idle-release', async (c) => {
+        const engine = getSyncEngine()
+        if (!engine) return c.json({ error: 'Not ready' }, 503)
+        const resolved = resolveSessionForNamespace(engine, c.req.param('id'), c.get('namespace'))
+        if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status)
+        const parsed = z.object({ id: z.string().uuid(), pid: z.number().int().min(2), marker: z.string().min(1), cancel: z.boolean().optional() }).safeParse(await c.req.json().catch(() => null))
+        if (!parsed.success) return c.json({ error: 'Invalid release proof' }, 400)
+        if (parsed.data.cancel) {
+            engine.desktopLeaseRelease.cancel(resolved.sessionId, parsed.data.id)
+            return c.json({ ok: true })
+        }
+        return c.json({ ok: engine.beginDesktopIdleRelease(resolved.session, parsed.data) })
+    })
+
     app.get('/sessions/:id', async (c) => {
         const engine = getSyncEngine()
         if (!engine) {

@@ -260,7 +260,10 @@
     <string name="chat_open_settings">会话设置</string>
     <string name="chat_session_actions">会话操作</string>
     <string name="chat_scratchlist_badge">草稿夹</string>
-    <string name="chat_inactive_bar">会话已停止 — 发送消息即可恢复，或</string>
+    <string name="chat_resume_placeholder">发消息继续会话…</string>
+    <string name="chat_delivery_unknown">送达待确认</string>
+    <string name="chat_delivery_pending">暂时无法确认送达，请稍后再查看。</string>
+    <string name="chat_queue_missing">这条消息已不在队列中。</string>
     <string name="chat_retry">重试</string>
     <string name="chat_loading_messages">加载消息…</string>
     <string name="chat_loading_older">正在加载更早的消息…</string>
@@ -662,4 +665,9 @@
 <string name="update_error_apk">安装包校验失败（哈希、版本、包名或签名不符）。请重新下载，未执行安装。</string>
 <string name="update_error_install">无法打开 Android 安装器，请检查设备安全设置。</string>
 <string name="update_error_permission">请在 Android 设置中允许 HAPI 安装未知应用，再点击安装。设备的安全限制仍可能阻止安装。</string>
+<string name="chat_media_download">保存文件</string>
+<string name="chat_media_saving">正在保存…</string>
+<string name="chat_media_saved">文件已保存</string>
+<string name="chat_media_save_failed">保存失败，请检查连接后重试。</string>
+<string name="chat_media_unavailable">当前无法下载此文件。</string>
 </resources>

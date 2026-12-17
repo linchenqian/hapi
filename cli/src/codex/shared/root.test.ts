@@ -13,7 +13,7 @@ type NativeRequest = { id: string | number; method: string; params: unknown };
 vi.mock('../codexAppServerClient', () => ({
     CodexAppServerClient: class {
         initialized = false;
-        thread = { id: 'thread', turns: [] as NativeTurn[] };
+        thread = { id: 'thread', status: { type: 'idle' }, turns: [] as NativeTurn[] };
         settings: Record<string, unknown> = { model: 'mock', collaborationMode: { mode: 'default' } };
         queue: Array<{ id: string; clientUserMessageId: unknown; input: unknown }> = [];
         notify?: (method: string, params: unknown) => void;
@@ -31,6 +31,9 @@ vi.mock('../codexAppServerClient', () => ({
         async request(method: string, params: Record<string, unknown> = {}) {
             if (method === 'thread/read' || method === 'thread/resume') return { ...this.settings, thread: structuredClone(this.thread) };
             if (method === 'thread/list') return { data: [] };
+            if (method === 'thread/loaded/list') return { data: ['thread'] };
+            if (method === 'thread/goal/get') return { goal: null };
+            if (method === 'thread/backgroundTerminals/list') return { data: [] };
             if (method === 'thread/queue/list') return { data: this.queue };
             if (method === 'thread/settings/update') {
                 this.settings = { ...this.settings, ...params };
@@ -60,7 +63,7 @@ afterEach(async () => {
 async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; create?: RootHost['create'] }) {
     const directory = await mkdtemp('/tmp/hapi-shared-root-');
     let state: AgentState = { steeringActive: true };
-    let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex' };
+    let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex', hostStartMarker: 'test-generation' };
     let reconnect: (() => void) | null = null;
     const updateState = vi.fn((fn: (value: AgentState) => AgentState) => { state = fn(state); });
     const rpc = new Map<string, (raw: unknown) => Promise<unknown>>();
@@ -84,7 +87,8 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         sendSessionDeath() {}, async flush() {}, close() {}
     } as unknown as ApiSessionClient;
     const end = opts?.end ?? (async () => { throw new Error('Unexpected root archive'); });
-    const root = new SharedCodexRoot({ session, workingDirectory: directory } as SessionBootstrapResult, {
+    const desktopIdleRelease = vi.fn(async () => true);
+    const root = new SharedCodexRoot({ session, workingDirectory: directory, metadata, api: { desktopIdleRelease } } as unknown as SessionBootstrapResult, {
         directory, generation: 'test', endpoint: 'mock', settingsFor: () => undefined,
         create: opts?.create ?? (async () => { throw new Error('Unexpected root creation'); }),
         end
@@ -102,7 +106,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         responses: Array<{ id: string | number; result: unknown }>;
     };
     return {
-        root, native, rpc, send, consumed, uncertain, metadata: () => metadata, state: () => state, updateState,
+        root, native, rpc, send, consumed, uncertain, metadata: () => metadata, state: () => state, updateState, desktopIdleRelease,
         drain: () => (root as unknown as { notifications: Promise<void> }).notifications,
         reconnect: () => reconnect?.(),
         emitHubArchived: () => { for (const listener of hubArchivedListeners) listener(); },
@@ -124,6 +128,55 @@ async function startCompaction(f: Awaited<ReturnType<typeof fixture>>, id = 'inp
     f.native.notify('item/started', { threadId: 'thread', turnId, item: { id: 'compact', type: 'contextCompaction' } });
     return turn;
 }
+
+describe('temporary desktop lease idle proof', () => {
+    async function idleFixture() {
+        const f = await fixture();
+        vi.useFakeTimers(); vi.setSystemTime(Date.now() + 31_000);
+        return f;
+    }
+    it('seals only after 30 seconds of idle and a positive Hub queue fence', async () => {
+        const f = await fixture();
+        expect(await f.root.sealDesktopIdleRelease()).toBe(false);
+        vi.useFakeTimers(); vi.setSystemTime(Date.now() + 31_000);
+        expect(await f.root.sealDesktopIdleRelease()).toBe(true);
+        expect(f.desktopIdleRelease).toHaveBeenCalledOnce();
+        expect(f.desktopIdleRelease).toHaveBeenCalledWith('sid', expect.objectContaining({ pid: process.pid, marker: 'test-generation' }));
+        expect(await f.root.sealDesktopIdleRelease()).toBe(false);
+    });
+    it('retains ownership while there is queued native input or an active turn', async () => {
+        const f = await idleFixture();
+        f.native.queue.push({ id: 'native-q', clientUserMessageId: 'q', input: [] });
+        expect(await f.root.sealDesktopIdleRelease()).toBe(false);
+        expect(f.desktopIdleRelease).not.toHaveBeenCalled();
+        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'running' } });
+        expect(await f.root.sealDesktopIdleRelease()).toBe(false);
+    });
+    it.each(['thread/goal/get', 'thread/backgroundTerminals/list', 'thread/loaded/list'])('retains active background/foreign work: %s', async method => {
+        const f = await idleFixture();
+        const original = f.root.client.request.bind(f.root.client);
+        vi.spyOn(f.root.client, 'request').mockImplementation(async (name, params) => name !== method ? original(name, params)
+            : method === 'thread/goal/get' ? { goal: { status: 'active' } } : { data: ['foreign-or-job'] } as never);
+        expect(await f.root.sealDesktopIdleRelease()).toBe(false); expect(f.desktopIdleRelease).not.toHaveBeenCalled();
+    });
+    it('retains ownership on unknown native or Hub state', async () => {
+        const f = await idleFixture();
+        f.desktopIdleRelease.mockResolvedValue(false);
+        expect(await f.root.sealDesktopIdleRelease()).toBe(false);
+        f.desktopIdleRelease.mockRejectedValue(new Error('offline'));
+        await expect(f.root.sealDesktopIdleRelease()).rejects.toThrow('offline');
+        vi.spyOn(f.root.client, 'request').mockRejectedValue(new Error('native unavailable'));
+        await expect(f.root.sealDesktopIdleRelease()).rejects.toThrow('native unavailable');
+    });
+    it('cancels the Hub fence if work arrives during the idle handshake', async () => {
+        const f = await idleFixture();
+        f.desktopIdleRelease.mockImplementationOnce(async () => {
+            f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'new-round' } }); return true;
+        });
+        expect(await f.root.sealDesktopIdleRelease()).toBe(false);
+        expect(f.desktopIdleRelease).toHaveBeenLastCalledWith('sid', expect.objectContaining({ cancel: true }));
+    });
+});
 
 describe('optional bounded history replay', () => {
     it.each([

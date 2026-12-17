@@ -29,7 +29,7 @@ export type GatewayHooks = {
 /** Byte-preserving for normal traffic; only lifecycle requests have a binding barrier. */
 export async function startCodexGateway(options: {
     upstream: string; upstreamToken?: string; path?: string; token: string; hooks: GatewayHooks;
-}): Promise<{ endpoint: string; close(): Promise<void> }> {
+}): Promise<{ endpoint: string; connectionCount(): number; close(): Promise<void> }> {
     const server = createServer((_request, response) => { response.writeHead(404).end(); });
     const websocket = new WebSocketServer({ noServer: true, maxPayload: CODEX_WEBSOCKET_MAX_PAYLOAD });
     const connections = new Map<WebSocket, WebSocket>();
@@ -132,7 +132,7 @@ export async function startCodexGateway(options: {
     if (options.path) await chmod(options.path, 0o600);
     const address = server.address();
     const endpoint = options.path ? `unix://${options.path}` : `ws://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
-    return { endpoint, async close() {
+    return { endpoint, connectionCount: () => connections.size, async close() {
         for (const [client, upstream] of connections) { client.terminate(); upstream.terminate(); }
         websocket.close();
         await new Promise<void>(resolve => server.close(() => resolve()));

@@ -14,6 +14,7 @@ export type SSESubscription = {
 type SSEConnection = SSESubscription & {
     send: (event: SyncEvent, eventId?: string) => void | Promise<void>
     sendHeartbeat: () => void | Promise<void>
+    heartbeatPendingTicks: number
     close?: () => void
     inflight: number
     inflightBytes: number
@@ -40,6 +41,9 @@ const EVENT_BUFFER_CAPACITY = 256
  * cursors resync via REST like they always did.
  */
 const EVENT_BUFFER_MAX_BYTES = 2 * 1024 * 1024
+// Keep idle streams moving through short-lived mobile/proxy routes. Bound
+// heartbeat writes even when there is no other traffic to hit the write cap.
+export const SSE_HEARTBEAT_MS = 10_000
 
 export class SSEManager {
     private readonly connections: Map<string, SSEConnection> = new Map()
@@ -61,7 +65,7 @@ export class SSEManager {
     private eventBufferBytes = 0
     private readonly namespaceTags = new Map<string, string>()
 
-    constructor(heartbeatMs = 30_000, visibilityTracker: VisibilityTracker) {
+    constructor(heartbeatMs = SSE_HEARTBEAT_MS, visibilityTracker: VisibilityTracker) {
         this.heartbeatMs = heartbeatMs
         this.visibilityTracker = visibilityTracker
     }
@@ -87,6 +91,7 @@ export class SSEManager {
             machineId: options.machineId ?? null,
             send: options.send,
             sendHeartbeat: options.sendHeartbeat,
+            heartbeatPendingTicks: 0,
             close: options.close,
             inflight: 0,
             inflightBytes: 0,
@@ -142,7 +147,7 @@ export class SSEManager {
                 try {
                     await connection.send(item.event, item.eventId)
                 } catch {
-                    this.unsubscribe(connection.id)
+                    this.disconnect(connection)
                     return
                 }
             }
@@ -195,9 +200,8 @@ export class SSEManager {
         return { resume: 'ok', replay }
     }
 
-    private recordEvent(event: SyncEvent): number {
+    private recordEvent(event: SyncEvent, bytes: number): number {
         const seq = this.nextSeq++
-        const bytes = JSON.stringify(event).length
         this.eventBuffer.push({ seq, event, bytes })
         this.eventBufferBytes += bytes
         while (
@@ -224,6 +228,12 @@ export class SSEManager {
         return this.connections.has(id)
     }
 
+    private disconnect(connection: SSEConnection): void {
+        if (this.connections.get(connection.id) !== connection) return
+        this.unsubscribe(connection.id)
+        connection.close?.()
+    }
+
     async sendToast(namespace: string, event: Extract<SyncEvent, { type: 'toast' }>): Promise<number> {
         const deliveries: Array<Promise<{ id: string; ok: boolean }>> = []
         for (const connection of this.connections.values()) {
@@ -235,7 +245,7 @@ export class SSEManager {
             }
 
             deliveries.push(
-                Promise.resolve(connection.send(event))
+                Promise.resolve().then(() => connection.send(event))
                     .then(() => ({ id: connection.id, ok: true }))
                     .catch(() => ({ id: connection.id, ok: false }))
             )
@@ -259,8 +269,11 @@ export class SSEManager {
     }
 
     broadcast(event: SyncEvent): void {
-        const seq = this.recordEvent(event)
-        const eventBytes = JSON.stringify(event).length * 2
+        const encoded = JSON.stringify(event)
+        const wireBytes = Buffer.byteLength(encoded)
+        const seq = this.recordEvent(event, wireBytes)
+        // A blocked response may retain a JS string as well as encoded bytes.
+        const eventBytes = Math.max(encoded.length * 2, wireBytes)
         for (const connection of this.connections.values()) {
             if (!this.shouldSend(connection, event)) {
                 continue
@@ -271,8 +284,7 @@ export class SSEManager {
             const eventId = this.eventIdFor(seq, connection.namespace)
             if (connection.pending) {
                 if (connection.pending.length >= 4096 || connection.pendingBytes + eventBytes > 8 * 1024 * 1024) {
-                    this.unsubscribe(connection.id)
-                    connection.close?.()
+                    this.disconnect(connection)
                     continue
                 }
                 connection.pending.push({ event, eventId })
@@ -281,8 +293,7 @@ export class SSEManager {
             }
 
             if (connection.inflight >= 4096 || connection.inflightBytes + eventBytes > 8 * 1024 * 1024) {
-                this.unsubscribe(connection.id)
-                connection.close?.()
+                this.disconnect(connection)
                 continue
             }
             try {
@@ -291,21 +302,19 @@ export class SSEManager {
                     connection.inflight++
                     connection.inflightBytes += eventBytes
                     void Promise.resolve(result).catch(() => {
-                        this.unsubscribe(connection.id)
-                        connection.close?.()
+                        this.disconnect(connection)
                     }).finally(() => { connection.inflight--; connection.inflightBytes -= eventBytes })
                 }
             } catch {
-                this.unsubscribe(connection.id)
-                connection.close?.()
+                this.disconnect(connection)
             }
         }
     }
 
     stop(): void {
         this.stopHeartbeat()
-        for (const id of this.connections.keys()) {
-            this.visibilityTracker.removeConnection(id)
+        for (const connection of this.connections.values()) {
+            this.disconnect(connection)
         }
         this.connections.clear()
     }
@@ -317,9 +326,19 @@ export class SSEManager {
 
         this.heartbeatTimer = setInterval(() => {
             for (const connection of this.connections.values()) {
-                void Promise.resolve(connection.sendHeartbeat()).catch(() => {
-                    this.unsubscribe(connection.id)
-                })
+                if (connection.heartbeatPendingTicks > 0) {
+                    if (++connection.heartbeatPendingTicks > 3) this.disconnect(connection)
+                    continue
+                }
+                connection.heartbeatPendingTicks = 1
+                try {
+                    void Promise.resolve(connection.sendHeartbeat()).then(
+                        () => { connection.heartbeatPendingTicks = 0 },
+                        () => this.disconnect(connection)
+                    )
+                } catch {
+                    this.disconnect(connection)
+                }
             }
         }, this.heartbeatMs)
     }

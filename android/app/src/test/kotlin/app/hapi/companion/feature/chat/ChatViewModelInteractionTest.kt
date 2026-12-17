@@ -164,6 +164,7 @@ private class InteractionMachineStore : MachineListStore {
 private class RecordingChatApi : ChatSessionApi {
     val sendCalls = MutableStateFlow<List<Pair<String, SendMessageRequest>>>(emptyList())
     val sendFailures = ArrayDeque<Exception?>()
+    var sendGate: CompletableDeferred<Unit>? = null
 
     var resumeResult: ResumeSessionResponse? = null
     val resumeCalls = MutableStateFlow<List<Pair<String, String?>>>(emptyList())
@@ -208,6 +209,7 @@ private class RecordingChatApi : ChatSessionApi {
 
     override suspend fun sendMessage(sessionId: String, message: SendMessageRequest) {
         sendCalls.value = sendCalls.value + (sessionId to message)
+        sendGate?.await()
         sendFailures.removeFirstOrNull()?.let { throw it }
     }
 
@@ -216,8 +218,11 @@ private class RecordingChatApi : ChatSessionApi {
         return cancelResult
     }
 
-    override suspend fun retryIndeterminateMessage(sessionId: String, messageId: String): RetryIndeterminateMessageResponse =
-        RetryIndeterminateMessageResponse(status = "retried", localId = messageId)
+    var retryFailure: Exception? = null
+    override suspend fun retryIndeterminateMessage(sessionId: String, messageId: String): RetryIndeterminateMessageResponse {
+        retryFailure?.let { throw it }
+        return RetryIndeterminateMessageResponse(status = "retried", localId = messageId)
+    }
 
     override suspend fun steerMessage(sessionId: String, messageId: String): SteerQueuedMessageResponse {
         steerCalls.value = steerCalls.value + messageId
@@ -597,6 +602,38 @@ class ChatViewModelInteractionTest {
 
     // ---------------------------------------------------------------- send --
 
+    @Test fun `late HTTP failure cannot downgrade a message already consumed on the session stream`() = runTest {
+        val h = InteractionHarness(this)
+        h.api.sendGate = CompletableDeferred()
+        h.api.sendFailures += java.io.IOException("response lost")
+        h.viewModel.start()
+        h.viewModel.setComposerText("send once")
+        h.viewModel.sendMessage()
+        h.api.sendCalls.first { it.isNotEmpty() }
+        val window = h.window()
+        window.markConsumed(listOf("local-1"), 1500)
+        h.api.sendGate!!.complete(Unit)
+        testScheduler.runCurrent()
+        h.viewModel.retryFailedMessage("local-1")
+        testScheduler.runCurrent()
+        assertEquals(1, h.api.sendCalls.value.size)
+        assertEquals(MessageStatus.Sent, window.state.value.messages.single().status)
+    }
+
+    @Test fun `consume received after response loss clears retry state`() = runTest {
+        val h = InteractionHarness(this)
+        h.api.sendFailures += java.io.IOException("response lost")
+        h.viewModel.start()
+        h.viewModel.setComposerText("accepted")
+        h.viewModel.sendMessage()
+        val window = h.window()
+        window.state.first { it.messages.any { m -> m.status == MessageStatus.Failed } }
+        window.markConsumed(listOf("local-1"), 1500)
+        val row = window.state.value.messages.single()
+        assertEquals(MessageStatus.Sent, row.status)
+        assertEquals(1500L, row.invokedAtOrNull)
+    }
+
     @Test
     fun `optimistic send happy path posts queue delivery and settles to sent`() = runTest {
         val harness = InteractionHarness(this)
@@ -796,6 +833,21 @@ class ChatViewModelInteractionTest {
         vm.persistComposerDraft()
         harness.drafts.move(IX_SESSION, "replacement")
         assertEquals("latest keystrokes", harness.drafts.map["replacement"])
+    }
+
+    @Test fun `late disk restore cannot bring back a draft the user cleared`() = runTest {
+        val harness = InteractionHarness(this)
+        val vm = harness.viewModel
+        val gate = CompletableDeferred<Unit>()
+        harness.drafts.map[IX_SESSION] = "stale draft"
+        harness.drafts.loadGate = gate
+        vm.start()
+        testScheduler.runCurrent()
+        vm.setComposerText("changed")
+        vm.setComposerText("")
+        gate.complete(Unit)
+        testScheduler.runCurrent()
+        assertEquals("", vm.composer.value.text)
     }
 
     @Test fun `share waits for draft restore and handoff before allowing an explicit send`() = runTest {
@@ -1022,6 +1074,21 @@ class ChatViewModelInteractionTest {
                 }
             },
         )
+
+    @Test
+    fun `lost retry response reconciles queue instead of reporting a cancellation error`() = runTest {
+        val harness = InteractionHarness(this)
+        harness.viewModel.start()
+        testScheduler.runCurrent()
+        val window = harness.window()
+        window.ingestSseMessages(listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv", "local", "text"))))
+        window.markIndeterminate(listOf("local"))
+        harness.api.retryFailure = java.io.IOException("response lost")
+        harness.viewModel.retryIndeterminateMessage("srv")
+        testScheduler.runCurrent()
+        assertEquals(MessageStatus.Queued, window.state.value.messages.single().status)
+        assertTrue(harness.api.sendCalls.value.isEmpty())
+    }
 
     @Test
     fun `queued cancel invoked-race ingests the authoritative row as sent`() = runTest {

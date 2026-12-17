@@ -1819,8 +1819,13 @@ export function HappyThread(props: {
                             ) : (
                                 <>
                                     {props.messagesWarning ? (
-                                        <div className="mb-3 rounded-md bg-amber-500/10 p-2 text-xs">
-                                            {props.messagesWarning}
+                                        <div role="status" className="mb-3 flex items-center justify-center gap-2 text-xs text-[var(--app-hint)]">
+                                            {t('messages.loadFailed')}
+                                            {props.rawMessagesCount === 0 ? (
+                                                <button type="button" onClick={props.onRefresh} className="p-2 underline">
+                                                    {t('button.retry')}
+                                                </button>
+                                            ) : null}
                                         </div>
                                     ) : null}
 

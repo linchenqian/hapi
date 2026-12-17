@@ -92,26 +92,28 @@ These constants come from the web reference client (`web/src/hooks/useSSE.ts`) a
 
 | Constant | Value | Notes |
 |---|---|---|
-| Server heartbeat interval | 30 s | `{"type":"heartbeat","namespace":"…","data":{"timestamp":<ms>}}` |
+| Server heartbeat interval | 10 s | Older hubs may send only every 30 s. A blocked heartbeat write is bounded to three intervals. |
 | Staleness threshold | 90 s | No frames (of any kind) for 90 s ⇒ tear down and reconnect. |
 | Watchdog tick | 10 s | Staleness check interval; **skip checks while backgrounded**. |
 | Foreground-resume staleness check | 45 s | On app-foreground, if the last frame is older than 45 s, reconnect immediately (an OS suspend can kill the socket without any error ever surfacing; one missed heartbeat interval is already enough to distrust it). |
 | Connect timeout | 10 s | An attempt that has not reached OPEN in 10 s is likely hung on a dead pooled socket — abandon it and retry on a fresh connection. |
 | Backoff | 1 s base, ×2, cap 30 s | Delay for attempt *n* (n ≥ 1) = `min(cap, 1000 · 2^(n-1))`. **First retry is immediate** (jitter only). |
 | Jitter | +0–500 ms | Uniform, added to every delay. |
-| Slow ceiling | 300 s after 8 attempts | A hub that stays unreachable is usually down for hours; each retry through a relay costs a TLS handshake. |
-| Backgrounded | defer retries | Do not schedule retries while backgrounded; reconnect immediately on foreground. Reset the attempt counter to 0 on every successful open. |
+| Backgrounded | defer retries | Do not schedule retries while backgrounded; reconnect immediately on foreground. |
 
-Any received frame — heartbeat included — counts as activity for the staleness clock. Do not rely on a platform SSE library's built-in auto-reconnect: it will not honor the backoff, the background deferral, or the connect timeout.
+Any received frame — heartbeat included — counts as activity for the staleness clock. Android and Web reset retry backoff once a connection has lasted at least 5 seconds after the handshake, so immediate disconnects do not cause a tight retry loop. Do not rely on a platform SSE library's built-in auto-reconnect: it will not honor the backoff, the background deferral, or the connect timeout.
 
-Android's mobile policy deliberately keeps the foreground backoff capped at
-30 seconds (+ jitter), rather than applying the five-minute slow ceiling.
+Web and Android cap foreground backoff at 30 seconds (+ jitter). Android resets
+the delay only after five seconds of uptime so repeated handshake/EOF cycles back off.
 Connectivity can recover without a new default-network identity; the user
 must not need to leave and reopen the chat to reset a minutes-long wait.
 Each Android SSE attempt also owns a fresh connection pool: cancelling an
 HTTP/2 stream must not put the next attempt back on the same half-open TCP
 socket. Background retries remain suspended, and per-subscription replay
 cursors are retained across reconnects.
+Android also gives each TCP address attempt a five-second connect timeout,
+inside the ten-second overall handshake deadline. This leaves time for a
+fallback address instead of cancelling it when the first address times out.
 
 ---
 

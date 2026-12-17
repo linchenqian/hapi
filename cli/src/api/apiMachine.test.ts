@@ -10,6 +10,12 @@ const listGrokModelsForCwdMock = vi.hoisted(() => vi.fn())
 const listCopilotModelsForCwdMock = vi.hoisted(() => vi.fn())
 const listKimiModelsForCwdMock = vi.hoisted(() => vi.fn())
 const inspectCursorChatStoreMock = vi.hoisted(() => vi.fn())
+const readCodexDesktopCatalogMock = vi.hoisted(() => vi.fn())
+
+vi.mock('../modules/common/codexDesktopCatalog', async (original) => ({
+    ...await original<typeof import('../modules/common/codexDesktopCatalog')>(),
+    readCodexDesktopCatalog: readCodexDesktopCatalogMock
+}))
 
 vi.mock('socket.io-client', () => ({
     io: ioMock
@@ -134,7 +140,7 @@ async function callCursorChatStoreStatus(
     return JSON.parse(raw) as unknown
 }
 
-async function callListCodexSessions(client: ApiMachineClient, machineId: string, params: { cwd?: string | null; sessionIds?: string[] }): Promise<unknown> {
+async function callListCodexSessions(client: ApiMachineClient, machineId: string, params: { cwd?: string | null; sessionIds?: string[]; catalogOnly?: boolean; catalogRevision?: string }): Promise<unknown> {
     const manager = (client as unknown as { rpcHandlerManager: { handleRequest: (req: { method: string; params: string }) => Promise<string> } }).rpcHandlerManager
     const raw = await manager.handleRequest({
         method: `${machineId}:listCodexSessions`,
@@ -644,6 +650,38 @@ describe('ApiMachineClient Codex transcript handlers', () => {
         }
     })
 
+})
+
+describe('ApiMachineClient desktop catalog RPC', () => {
+    it('filters workspace scope before fingerprinting, sends no transcript and returns empty unchanged deltas', async () => {
+        const workspace = mkdtempSync(join(tmpdir(), 'hapi-catalog-allowed-'))
+        const outside = mkdtempSync(join(tmpdir(), 'hapi-catalog-outside-'))
+        const machine = makeMachine('desktop-catalog-machine')
+        const client = new ApiMachineClient('cli-token', machine, [workspace])
+        const item = { id: 'native', title: 'Title', cwd: workspace, file: '/native/rollout.jsonl',
+            createdAt: 1000, modifiedAt: 2000, archived: false, hasUserEvents: true }
+        try {
+            readCodexDesktopCatalogMock.mockResolvedValue([item, { ...item, id: 'outside', cwd: outside }])
+            const first = await callListCodexSessions(client, machine.id, { catalogOnly: true }) as {
+                success: true; sessions: unknown[]; catalogRevision: string; unchanged: boolean
+            }
+            expect(first).toMatchObject({ success: true, sessions: [item], unchanged: false })
+            expect(first.catalogRevision).toMatch(/^[a-f0-9]{64}$/)
+            readCodexDesktopCatalogMock.mockResolvedValue([item, { ...item, id: 'outside', cwd: outside, title: 'Private change' }])
+            expect(await callListCodexSessions(client, machine.id, { catalogOnly: true, catalogRevision: first.catalogRevision }))
+                .toEqual({ success: true, sessions: [], unchanged: true, catalogRevision: first.catalogRevision })
+            expect(await callListCodexSessions(client, machine.id, { catalogOnly: true, sessionIds: ['native'] }))
+                .toMatchObject({ success: false })
+            readCodexDesktopCatalogMock.mockRejectedValue(new Error('private index details'))
+            expect(await callListCodexSessions(client, machine.id, { catalogOnly: true }))
+                .toEqual({ success: false, error: 'Native Codex session index is temporarily unavailable' })
+        } finally {
+            client.shutdown()
+            readCodexDesktopCatalogMock.mockReset()
+            rmSync(workspace, { recursive: true, force: true })
+            rmSync(outside, { recursive: true, force: true })
+        }
+    })
 })
 
 describe('ApiMachineClient Pi transcript handlers', () => {

@@ -157,7 +157,8 @@ export const SessionPermissionModeRequestSchema = z.object({
 export type SessionPermissionModeRequest = z.infer<typeof SessionPermissionModeRequestSchema>
 
 export const ResumeSessionRequestSchema = z.object({
-    permissionMode: PermissionModeSchema.optional()
+    permissionMode: PermissionModeSchema.optional(),
+    forceDesktopTakeover: z.boolean().optional()
 })
 
 export type ResumeSessionRequest = z.infer<typeof ResumeSessionRequestSchema>
@@ -210,6 +211,9 @@ export const CodexLocalSessionSummarySchema = z.object({
     cwd: z.string().nullable().optional(),
     file: z.string().min(1),
     modifiedAt: z.number(),
+    createdAt: z.number().optional(),
+    archived: z.boolean().optional(),
+    hasUserEvents: z.boolean().optional(),
     originator: z.string().nullable().optional(),
     cliVersion: z.string().nullable().optional(),
     source: z.string().nullable().optional(),
@@ -223,11 +227,13 @@ export const CodexLocalSessionWithMessagesSchema = CodexLocalSessionSummarySchem
 
 export const ListCodexSessionsRpcRequestSchema = z.object({
     cwd: z.string().nullable().optional(),
-    sessionIds: z.array(z.string().min(1)).optional()
+    sessionIds: z.array(z.string().min(1)).optional(),
+    catalogOnly: z.boolean().optional(),
+    catalogRevision: z.string().optional()
 })
 
 export const ListCodexSessionsRpcResponseSchema = z.union([
-    z.object({ success: z.literal(true), sessions: z.array(z.union([CodexLocalSessionWithMessagesSchema, CodexLocalSessionSummarySchema])) }),
+    z.object({ success: z.literal(true), sessions: z.array(z.union([CodexLocalSessionWithMessagesSchema, CodexLocalSessionSummarySchema])), catalogRevision: z.string().optional(), unchanged: z.boolean().optional() }),
     z.object({ success: z.literal(false), error: z.string() })
 ])
 
@@ -239,6 +245,21 @@ export const ArchiveCodexSessionRpcResponseSchema = z.union([
 
 export type ListCodexSessionsRpcRequest = z.infer<typeof ListCodexSessionsRpcRequestSchema>
 export type ListCodexSessionsRpcResponse = z.infer<typeof ListCodexSessionsRpcResponseSchema>
+
+export const ReadCodexHistoryPageRequestSchema = z.object({
+    sessionId: z.string().uuid(),
+    beforeByte: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+    limit: z.number().int().min(1).max(200).default(50)
+})
+export const ReadCodexHistoryPageResponseSchema = z.union([
+    z.object({ success: z.literal(true), epoch: z.number().int().nonnegative(),
+        messages: z.array(z.object({ offset: z.number().int().nonnegative(), at: z.number().int().positive(),
+            role: z.enum(['user', 'assistant']), text: z.string().max(17_000) })).max(200),
+        beforeByte: z.number().int().nonnegative(), hasMore: z.boolean() }),
+    z.object({ success: z.literal(false), error: z.string() })
+])
+export type ReadCodexHistoryPageRequest = z.infer<typeof ReadCodexHistoryPageRequestSchema>
+export type ReadCodexHistoryPageResponse = z.infer<typeof ReadCodexHistoryPageResponseSchema>
 export type ArchiveCodexSessionRpcRequest = z.infer<typeof ArchiveCodexSessionRpcRequestSchema>
 export type ArchiveCodexSessionRpcResponse = z.infer<typeof ArchiveCodexSessionRpcResponseSchema>
 

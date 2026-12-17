@@ -7,6 +7,7 @@ export default {
   'loading.file': 'Loading file…',
   'loading.files': 'Loading files…',
   'loading.messages': 'Loading messages…',
+  'messages.loadFailed': 'Some messages could not be loaded',
   'loading.machines': 'Loading machines…',
   'message.copy': 'Copy',
   'message.copied': 'Copied',
@@ -250,6 +251,7 @@ export default {
 
   // Session inactive
   'session.inactive.autoResume': 'This session is inactive. Send a message to resume.',
+  'session.inactive.desktopHistory': 'Read-only desktop history. Viewing does not start or take over the desktop session. Sending a message attempts to resume execution.',
   'session.inactive.cannotResume': 'This session is inactive and cannot be resumed.',
 
   // Session header
@@ -812,6 +814,7 @@ export default {
   'send.blocked.title': 'Cannot send message',
   'send.blocked.noConnection': 'Not connected to server',
   'resume.failed.title': 'Resume failed',
+  'resume.desktopTakeover.confirm': 'Desktop Codex owns this conversation. Force takeover? This stops its verified shared background process and may interrupt OTHER conversations running in the desktop app. The app itself stays open. HAPI releases its own execution after the queue is empty and idle for 30 seconds. Cancel to keep desktop work running.',
   'toast.ready.title': 'Ready for input',
   'toast.ready.body': '{agent} is waiting in {session}',
   'toast.permission.title': 'Permission Request',

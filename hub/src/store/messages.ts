@@ -377,8 +377,12 @@ export function getFirstMessages(
     return rows.map(toStoredMessage)
 }
 
-/** CLI reconnect backfill: returns messages above the seq cursor that are
- *  deliverable now, i.e. excludes future-scheduled rows (scheduled_at > now).
+/** CLI reconnect backfill: never deliver an already acknowledged localId as
+ *  new work. The CLI's in-memory deduplication is bounded and the backfill
+ *  protocol does not carry invokedAt. Filter before LIMIT so a page of old
+ *  acknowledgements cannot hide a pending prompt. Keep id-less events.
+ *
+ *  Also exclude future-scheduled rows (scheduled_at > now).
  *  Without this filter, a CLI reconnect between schedule time and release time
  *  would replay future-scheduled rows via the normal message stream and the
  *  runner would consume them immediately, bypassing the mature-scan path.
@@ -399,6 +403,7 @@ export function getDeliverableMessagesAfter(
         SELECT * FROM messages
         WHERE session_id = ?
           AND seq > ?
+          AND (local_id IS NULL OR invoked_at IS NULL)
           AND (scheduled_at IS NULL OR scheduled_at <= ?)
           AND delivery_state = 'queued'
         ORDER BY seq ASC
@@ -922,28 +927,31 @@ export function markMessagesInvoked(
     ).run(invokedAt, sessionId, ...localIds).changes
 }
 
-/** Move an uninvoked steer through its durable delivery states. */
-export function setMessagesDeliveryState(
+/** Return only the rows that moved. A delayed or mixed CLI batch can
+ * include IDs that are already consumed or no longer exist. */
+export function transitionMessagesDeliveryState(
     db: Database,
     sessionId: string,
     localIds: string[],
     state: SteerDeliveryState
-): number {
-    if (localIds.length === 0) return 0
+): string[] {
+    if (localIds.length === 0) return []
     const placeholders = localIds.map(() => '?').join(', ')
     const fromStates = state === 'queued'
         ? "'dispatching', 'indeterminate'"
         : state === 'dispatching'
             ? "'queued', 'indeterminate'"
             : "'queued', 'dispatching'"
-    return prepareCached(db, 
+    const rows = prepareCached(db,
         `UPDATE messages
          SET delivery_state = ?
          WHERE session_id = ?
            AND local_id IN (${placeholders})
            AND invoked_at IS NULL
-           AND delivery_state IN (${fromStates})`
-    ).run(state, sessionId, ...localIds).changes
+           AND delivery_state IN (${fromStates})
+         RETURNING local_id`
+    ).all(state, sessionId, ...localIds) as Array<{ local_id: string }>
+    return rows.map(row => row.local_id)
 }
 
 /** Hold an ambiguous steer out of automatic replay without claiming delivery. */
@@ -952,7 +960,7 @@ export function markMessagesIndeterminate(
     sessionId: string,
     localIds: string[]
 ): number {
-    return setMessagesDeliveryState(db, sessionId, localIds, 'indeterminate')
+    return transitionMessagesDeliveryState(db, sessionId, localIds, 'indeterminate').length
 }
 
 /** Settle immediate queued rows on an archived clear source without touching

@@ -217,7 +217,7 @@ export function createSessionsRoutes(getSyncEngine: () => SyncEngine | null): Ho
         const result = await engine.resumeSession(
             sessionResult.sessionId,
             namespace,
-            permissionMode !== undefined ? { permissionMode } : undefined
+            Object.keys(parsed.data).length ? parsed.data : undefined
         )
         if (result.type === 'error') {
             const status = result.code === 'no_machine_online' ? 503

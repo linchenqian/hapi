@@ -247,6 +247,27 @@ describe('alive incremental events', () => {
         expect(events.find((event) => event.type === 'session-updated')).toBeUndefined()
     })
 
+    it('does not start a phantom turn for consumed, uncertain or future scheduled prompts', async () => {
+        const store = new Store(':memory:')
+        const engine = new SyncEngine(store, { of: () => ({ to: () => ({ emit() {} }) }) } as never,
+            new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            const session = engine.getOrCreateSession('no-phantom-turn', { path: '/tmp', host: 'localhost' }, null, 'default')
+            engine.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: false })
+            store.messages.addMessage(session.id, { role: 'user' }, 'consumed')
+            store.messages.markMessagesInvoked(session.id, ['consumed'], Date.now())
+            store.messages.addMessage(session.id, { role: 'user' }, 'uncertain')
+            store.messages.markMessagesIndeterminate(session.id, ['uncertain'])
+            for (const localId of ['consumed', 'uncertain', 'later']) {
+                await engine.sendMessage(session.id, {
+                    text: 'prompt', localId,
+                    scheduledAt: localId === 'later' ? Date.now() + 60_000 : null
+                })
+                expect(engine.getSession(session.id)?.thinking).toBe(false)
+            }
+        } finally { engine.stop() }
+    })
+
     it('starts a fresh grace window when an old local message is retried', async () => {
         const store = new Store(':memory:')
         const io = {

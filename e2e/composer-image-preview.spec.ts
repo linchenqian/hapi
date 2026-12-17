@@ -65,7 +65,10 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
             const ticks = Number(await page.getByTestId('refresh-count').textContent())
             await expect.poll(async () => Number(await page.getByTestId('refresh-count').textContent())).toBeGreaterThan(ticks + 5)
             await expect(dialog).toBeVisible()
-            await dialog.locator('div').last().click({ position: { x: 5, y: 5 } })
+            // The mobile metadata footer is the last div, not the backdrop.
+            await dialog.locator('[data-image-preview-info]:visible').click()
+            await expect(dialog).toBeVisible()
+            await dialog.locator('[data-image-preview-backdrop]').click({ position: { x: 5, y: 5 } })
             await expect(dialog).toBeHidden()
         })
     })

@@ -7,6 +7,7 @@ export default {
   'loading.file': '加载文件…',
   'loading.files': '加载文件…',
   'loading.messages': '加载消息…',
+  'messages.loadFailed': '部分消息暂时无法加载',
   'loading.machines': '加载机器…',
   'message.copy': '复制',
   'message.copied': '已复制',
@@ -250,6 +251,7 @@ export default {
 
   // Session inactive
   'session.inactive.autoResume': '此会话已停止。发送消息即可恢复。',
+  'session.inactive.desktopHistory': '只读查看电脑端历史，不会启动或接管桌面会话。发送消息才会尝试恢复执行。',
   'session.inactive.cannotResume': '此会话已停止，无法恢复。',
 
   // Session header
@@ -810,6 +812,7 @@ export default {
   'send.blocked.title': '无法发送消息',
   'send.blocked.noConnection': '未连接到服务器',
   'resume.failed.title': '恢复会话失败',
+  'resume.desktopTakeover.confirm': '电脑端 Codex 正占用此会话。是否强制接管？这会停止经核验的共享后台子进程，可能中断电脑端正在处理的其他会话；不会退出整个 App。HAPI 队列清空且空闲 30 秒后释放自己的执行进程。取消则继续保留电脑端任务。',
   'toast.ready.title': '等待输入',
   'toast.ready.body': '{agent} 正在 {session} 等待你的输入',
   'toast.permission.title': '权限请求',

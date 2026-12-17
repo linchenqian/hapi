@@ -83,6 +83,26 @@ describe('shared native queue', () => {
         expect(queue.state('native')).toBe('unknown'); expect(mirror).not.toHaveBeenCalledWith('native', null);
         await queue.deleted('n'); expect(mirror).toHaveBeenCalledWith('native', null);
     });
+    it.each([true, false])('clears uncertainty only when a fresh snapshot proves the same input is still queued (first ACK: %s)', async firstAck => {
+        const { rpc, client, dir, consumed, uncertain } = await fixture();
+        const requeued = vi.fn(async () => true).mockResolvedValueOnce(firstAck);
+        const queue = new SharedCodexQueue(client, 'thread', join(dir, 'native.json'), consumed, uncertain, undefined, requeued);
+        const item = { id: 'n', clientUserMessageId: 'native', input };
+        rpc.mockResolvedValueOnce({ data: [item] }).mockResolvedValueOnce({ data: [] }).mockResolvedValue({ data: [item] });
+        await queue.reconcile();
+        await queue.reconcile();
+        expect(uncertain).toHaveBeenCalledWith(['native']);
+        expect(requeued).not.toHaveBeenCalled();
+        await queue.reconcile();
+        expect(queue.state('native')).toBe('queued');
+        expect(requeued).toHaveBeenCalledWith(['native']);
+        await queue.reconcile();
+        await queue.committed('native');
+        await queue.reconcile();
+        expect(queue.state('native')).toBe('consumed');
+        expect(requeued).toHaveBeenCalledTimes(firstAck ? 1 : 2);
+        expect(rpc.mock.calls.every(([method]) => method === 'thread/queue/list')).toBe(true);
+    });
     it('treats a failed reconciliation during cancel as indeterminate, not a failed ACK', async () => {
         const { queue, rpc } = await fixture();
         rpc.mockResolvedValueOnce({ queuedSubmission: { id: 'n', input, clientUserMessageId: 'local' } }); await queue.enqueue('local', input);
@@ -100,6 +120,33 @@ describe('shared native queue', () => {
         rpc.mockImplementation(async () => { await queue.committed('local'); return { queuedSubmission: { id: 'native', input, clientUserMessageId: 'local' } }; });
         await queue.enqueue('local', input);
         expect(queue.state('local')).toBe('consumed'); expect(consumed).toHaveBeenCalledWith(['local']);
+    });
+    it('never interprets a failed ledger save after native acceptance as a rejected add', async () => {
+        const { queue, rpc, uncertain } = await fixture();
+        const queued = { id: 'native', input, clientUserMessageId: 'local' };
+        rpc.mockImplementationOnce(async () => {
+            vi.spyOn(queue as unknown as { save(): Promise<void> }, 'save').mockRejectedValueOnce(new Error('disk full'));
+            return { queuedSubmission: queued };
+        }).mockResolvedValue({ data: [queued] });
+        await expect(queue.enqueue('local', input)).rejects.toThrow('disk full');
+        expect(queue.state('local')).toBe('unknown');
+        expect(uncertain).toHaveBeenCalledWith(['local']);
+        await queue.enqueue('local', input);
+        expect(queue.state('local')).toBe('queued');
+        expect(rpc.mock.calls.map(([method]) => method)).toEqual(['thread/queue/add', 'thread/queue/list']);
+    });
+    it('does not steer a message confirmed consumed while the delete ACK was in flight', async () => {
+        const { queue, rpc } = await fixture();
+        const queued = { id: 'native', input, clientUserMessageId: 'local' };
+        rpc.mockResolvedValueOnce({ queuedSubmission: queued }).mockResolvedValueOnce({ data: [queued] })
+            .mockImplementationOnce(async () => {
+                await queue.committed('local');
+                return { deleted: true };
+            });
+        await queue.enqueue('local', input);
+        expect(await queue.steer('local', 'turn')).toMatchObject({ steered: false });
+        expect(queue.state('local')).toBe('consumed');
+        expect(rpc.mock.calls.map(([method]) => method)).toEqual(['thread/queue/add', 'thread/queue/list', 'thread/queue/delete']);
     });
     it('persists uncertainty before dispatch and never blindly re-enqueues after a crash', async () => {
         const { queue, rpc, client, dir, consumed, uncertain } = await fixture();

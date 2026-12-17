@@ -95,6 +95,7 @@ fun ChatComposer(
     dictation: DictationState? = null,
     onDictationToggle: () -> Unit = {},
     onDictationCancel: () -> Unit = {},
+    resumeOnSend: Boolean = false,
 ) {
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -171,7 +172,9 @@ fun ChatComposer(
                             Box {
                                 if (state.text.isEmpty()) {
                                     Text(
-                                        text = stringResource(R.string.chat_composer_placeholder),
+                                        text = stringResource(
+                                            if (resumeOnSend) R.string.chat_resume_placeholder else R.string.chat_composer_placeholder,
+                                        ),
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = MaterialTheme.hapi.hint,
                                         maxLines = 1,

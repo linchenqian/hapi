@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SessionSummary } from '@/types/api'
 import type { Session } from '@/types/api'
 import { queryKeys } from '@/lib/query-keys'
+import { appendOptimisticMessage, clearMessageWindow, getMessageWindowState } from '@/lib/message-window-store'
 import {
     applySessionDetailPatch,
     canApplyVersionedSummaryPatch,
@@ -36,13 +37,16 @@ class FakeEventSource {
         this.readyState = FakeEventSource.CLOSED
     }
 
-    simulateOpen(): void {
+    simulateOpen(withHandshake = true): void {
         this.readyState = FakeEventSource.OPEN
         this.onopen?.()
+        if (withHandshake) {
+            this.simulateMessage({ type: 'connection-changed', data: { status: 'connected', subscriptionId: 'test' } })
+        }
     }
 
-    simulateMessage(data: unknown): void {
-        this.onmessage?.({ data: JSON.stringify(data) } as MessageEvent<string>)
+    simulateMessage(data: unknown, lastEventId = ''): void {
+        this.onmessage?.({ data: JSON.stringify(data), lastEventId } as MessageEvent<string>)
     }
 }
 
@@ -71,8 +75,96 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
     })
 
     afterEach(() => {
+        vi.restoreAllMocks()
         vi.unstubAllGlobals()
         vi.useRealTimers()
+    })
+
+    it('retries immediately when the network returns, carrying the cursor and ignoring the old source', () => {
+        const { unmount } = renderUseSSE()
+        const first = FakeEventSource.instances[0]!
+        act(() => {
+            first.simulateOpen()
+            first.simulateMessage({ type: 'session-ended', sessionId: 'test' }, 'cursor-1')
+            first.onerror?.({})
+            first.simulateMessage({ type: 'session-ended', sessionId: 'test' }, 'late-event')
+            window.dispatchEvent(new Event('online'))
+        })
+        expect(FakeEventSource.instances).toHaveLength(2)
+        expect(new URL(FakeEventSource.instances[1]!.url).searchParams.get('lastEventId')).toBe('cursor-1')
+        act(() => vi.advanceTimersByTime(600))
+        expect(FakeEventSource.instances).toHaveLength(2)
+        unmount()
+    })
+
+    it('backs off when the proxy repeatedly closes streams immediately after the handshake', () => {
+        const { unmount } = renderUseSSE()
+        const drop = () => {
+            const source = FakeEventSource.instances.at(-1)!
+            source.simulateOpen()
+            source.onerror?.({})
+        }
+        act(drop)
+        act(() => vi.advanceTimersByTime(600))
+        expect(FakeEventSource.instances).toHaveLength(2)
+        act(drop)
+        act(() => vi.advanceTimersByTime(600))
+        expect(FakeEventSource.instances).toHaveLength(2)
+        act(() => vi.advanceTimersByTime(1_000))
+        expect(FakeEventSource.instances).toHaveLength(3)
+        act(() => FakeEventSource.instances[2]!.simulateOpen())
+        act(() => vi.advanceTimersByTime(6_000))
+        act(() => FakeEventSource.instances[2]!.onerror?.({}))
+        act(() => vi.advanceTimersByTime(600))
+        expect(FakeEventSource.instances).toHaveLength(4)
+        unmount()
+    })
+
+    it('defers an already scheduled retry while hidden and resumes exactly once', () => {
+        const { unmount } = renderUseSSE()
+        const visibility = vi.spyOn(document, 'visibilityState', 'get')
+        act(() => {
+            FakeEventSource.instances[0]!.onerror?.({})
+            visibility.mockReturnValue('hidden')
+            document.dispatchEvent(new Event('visibilitychange'))
+            vi.advanceTimersByTime(1_000)
+            window.dispatchEvent(new Event('online'))
+        })
+        expect(FakeEventSource.instances).toHaveLength(1)
+        act(() => {
+            visibility.mockReturnValue('visible')
+            document.dispatchEvent(new Event('visibilitychange'))
+        })
+        expect(FakeEventSource.instances).toHaveLength(2)
+        unmount()
+    })
+
+    it('caps retries to 30 seconds plus jitter for visible chats', () => {
+        const { unmount } = renderUseSSE()
+        for (let attempt = 0; attempt < 11; attempt++) {
+            act(() => FakeEventSource.instances[attempt]!.onerror?.({}))
+            act(() => vi.advanceTimersByTime(30_500))
+            expect(FakeEventSource.instances).toHaveLength(attempt + 2)
+        }
+        unmount()
+    })
+
+    it.each([
+        { id: 'local', localId: 'local' },
+        { id: 'stored', localId: null }
+    ])('removes a cancelled $id row even when one id is unavailable', ({ id, localId }) => {
+        const { unmount } = renderUseSSE()
+        const sessionId = 'cancel-before-echo'
+        appendOptimisticMessage(sessionId, {
+            id, seq: null, localId, invokedAt: null, createdAt: 1000,
+            content: { role: 'user', content: { type: 'text', text: 'cancel me' } }
+        })
+        act(() => FakeEventSource.instances[0]!.simulateMessage({
+            type: 'message-cancelled', sessionId, messageId: 'stored', localId: 'local'
+        }))
+        expect(getMessageWindowState(sessionId).messages).toHaveLength(0)
+        clearMessageWindow(sessionId)
+        unmount()
     })
 
     it('reconnects on visibility resume when a heartbeat interval was missed', () => {
@@ -126,6 +218,31 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         act(() => { vi.advanceTimersByTime(600) })
         expect(FakeEventSource.instances).toHaveLength(2)
 
+        unmount()
+    })
+
+    it('times out headers without a handshake and lets the user retry immediately', () => {
+        const onDisconnect = vi.fn()
+        const { result, unmount } = renderUseSSE({ onDisconnect })
+        act(() => FakeEventSource.instances[0]!.simulateOpen(false))
+        act(() => vi.advanceTimersByTime(10_000))
+        expect(onDisconnect).toHaveBeenCalledWith('connect-timeout')
+        act(() => result.current.reconnect())
+        expect(FakeEventSource.instances).toHaveLength(2)
+        act(() => FakeEventSource.instances[1]!.simulateOpen())
+        expect(result.current.subscriptionId).toBe('test')
+        unmount()
+    })
+
+    it('does not lose a batched session invalidation when reconnecting before the flush', () => {
+        const { queryClient, result, unmount } = renderUseSSE()
+        const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+        act(() => {
+            FakeEventSource.instances[0]!.simulateMessage({ type: 'session-updated', sessionId: 's' }, 'cursor-1')
+            result.current.reconnect()
+        })
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.session('s') })
+        expect(new URL(FakeEventSource.instances[1]!.url).searchParams.get('lastEventId')).toBe('cursor-1')
         unmount()
     })
 

@@ -11,6 +11,7 @@ import { initializeSharedClient } from './launch';
 import { record } from './gateway';
 import { isProcessAlive } from '@/utils/process';
 import { notifyRunnerSessionStarted } from '@/runner/controlClient';
+import { bootstrapExistingSession } from '@/agent/sessionFactory';
 
 const state = vi.hoisted(() => ({ home: '', sessions: new Map<string, MockSession>(), beforeBootstrap: undefined as (() => Promise<void>) | undefined }));
 const BOOTSTRAP_START_MARKER = vi.hoisted(() => 'Tue Sep 29 09:00:00 2026');
@@ -52,6 +53,79 @@ vi.mock('../utils/buildHapiMcpBridge', () => ({ buildHapiMcpBridge: async () => 
 
 // Explicit opt-in: installed official binary, entirely isolated CODEX_HOME, mock Responses API only.
 describe.skipIf(process.env.HAPI_RUN_SHARED_CODEX_TESTS !== '1')('installed Codex shared runtime', () => {
+    it('reports a real native writer conflict, drains two inputs, then releases its private engine for native desktop resume', async () => {
+        const home = await mkdtemp('/tmp/hapi-desktop-lease-real-'); state.home = home;
+        const ch = join(home, 'codex'); const cwd = join(home, 'work'); await mkdir(ch); await mkdir(cwd);
+        let modelRequests = 0;
+        const http = createServer((request, response) => {
+            request.resume(); request.on('end', () => {
+                if (!request.url?.endsWith('/responses')) { response.writeHead(404).end(); return; }
+                modelRequests++; const id = randomUUID();
+                const events = [{ type: 'response.created', response: { id } },
+                    { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', id: `msg_${id}`, content: [{ type: 'output_text', text: 'MOCK LEASE ANSWER' }] } },
+                    { type: 'response.completed', response: { id, usage: { input_tokens: 2, output_tokens: 2, total_tokens: 4 } } }];
+                response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                response.end(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''));
+            });
+        });
+        await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+        const port = (http.address() as { port: number }).port;
+        await writeFile(join(ch, 'config.toml'), `model = "mock-model"\nmodel_provider = "mock"\napproval_policy = "never"\nsandbox_mode = "read-only"\n[model_providers.mock]\nname = "Isolated mock"\nbase_url = "http://127.0.0.1:${port}/v1"\nwire_api = "responses"\nrequires_openai_auth = false\nsupports_websockets = false\nrequest_max_retries = 0\nstream_max_retries = 0\n[analytics]\nenabled = false\n[feedback]\nenabled = false\n[projects."${cwd}"]\ntrust_level = "trusted"\n`);
+        vi.stubEnv('CODEX_HOME', ch); vi.stubEnv('HOME', home);
+        const owner = new CodexAppServerClient({ cwd });
+        const observer = new CodexAppServerClient({ cwd });
+        const abort = new AbortController(); let running: Promise<void> | undefined;
+        const hubFence = vi.fn(async () => true);
+        const existing = vi.mocked(bootstrapExistingSession);
+        existing.mockImplementation(async () => {
+            const session = new MockSession(cwd);
+            state.sessions.set(session.sessionId, session);
+            return { session: session as unknown as ApiSessionClient, sessionInfo: { id: session.sessionId, namespace: 'test' },
+                metadata: { ...session.metadata, hostStartMarker: BOOTSTRAP_START_MARKER }, workingDirectory: cwd, machineId: 'test',
+                startedBy: 'runner', api: { desktopIdleRelease: hubFence } } as unknown as Awaited<ReturnType<typeof bootstrapExistingSession>>;
+        });
+        try {
+            let completed = false;
+            owner.setServerRequestHandler(() => {});
+            owner.setNotificationHandler(method => { if (method === 'turn/completed') completed = true; });
+            await initializeSharedClient(owner);
+            const thread = record(record(await owner.request('thread/start', { cwd })).thread);
+            const threadId = String(thread.id);
+            await owner.request('thread/metadata/update', { threadId, gitInfo: { branch: null } });
+            await owner.request('turn/start', { threadId, input: [{ type: 'text', text: 'Isolated seed, no external model' }] });
+            await vi.waitFor(() => expect(completed).toBe(true), { timeout: 15_000 });
+            const { runSharedRuntime } = await import('./runtime');
+            const options = { startedBy: 'runner' as const, resumeSessionId: threadId, existingSessionId: randomUUID(), codexDesktopLease: {}, workingDirectory: cwd };
+            await expect(runSharedRuntime(options)).rejects.toThrow('CODEX_DESKTOP_WRITER_CONFLICT');
+            // Stop only the process created by this test, never the real desktop.
+            await owner.disconnect();
+            let ready!: (value: import('./runtime').RuntimeReady) => void;
+            const readiness = new Promise<import('./runtime').RuntimeReady>(resolve => { ready = resolve; });
+            running = runSharedRuntime(options, ready, abort.signal);
+            const { runtime, sessionId } = await Promise.race([readiness, running.then(() => { throw new Error('Stopped before ready'); })]);
+            const web = state.sessions.get(sessionId)!;
+            web.user?.({ content: { text: 'FIRST QUEUED INPUT' } }, 'lease-first');
+            web.user?.({ content: { text: 'SECOND QUEUED INPUT' } }, 'lease-second');
+            await vi.waitFor(() => {
+                expect(web.consumed).toEqual(expect.arrayContaining(['lease-first', 'lease-second']));
+                expect(web.messages.filter(body => record(body).type === 'message' && record(body).message === 'MOCK LEASE ANSWER').length).toBeGreaterThanOrEqual(2);
+            }, { timeout: 20_000 });
+            expect(web.dead).toBe(false); expect(hubFence).not.toHaveBeenCalled();
+            await vi.waitFor(() => expect(web.dead).toBe(true), { timeout: 45_000 });
+            await running;
+            expect(hubFence).toHaveBeenCalledOnce(); expect(isProcessAlive(runtime.serverPid!)).toBe(false);
+            expect(web.metadata.lifecycleState).not.toBe('archived'); expect(modelRequests).toBe(3);
+            await initializeSharedClient(observer);
+            const resumed = record(await observer.request('thread/resume', { threadId, excludeTurns: true }));
+            expect(record(resumed.thread).id).toBe(threadId);
+            expect(record(resumed.thread).archived).not.toBe(true);
+        } finally {
+            abort.abort(); await running?.catch(() => {}); existing.mockReset();
+            await Promise.allSettled([owner.disconnect(), observer.disconnect()]);
+            http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
+            await rm(home, { recursive: true, force: true, maxRetries: 3 });
+        }
+    }, 90_000);
     afterEach(() => { vi.unstubAllEnvs(); state.sessions.clear(); state.beforeBootstrap = undefined; });
     it('rejects a child ID before creating a HAPI binding or calling native resume', async () => {
         const home = await mkdtemp('/tmp/hapi-shared-child-'); state.home = home;

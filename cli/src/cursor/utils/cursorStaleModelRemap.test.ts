@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
     _resetSharedCursorModelsCacheForTests,
     writeSharedCursorModelsCache
@@ -10,6 +13,17 @@ import {
 } from './cursorStaleModelRemap';
 
 describe('cursorStaleModelRemap', () => {
+    // The launcher suite also rewrites/removes the cross-process catalog.
+    // Keep these real disk-cache assertions independent of worker ordering.
+    beforeAll(() => {
+        const testHome = mkdtempSync(join(tmpdir(), 'hapi-cursor-remap-'));
+        vi.stubEnv('HAPI_HOME', testHome);
+        return () => {
+            vi.unstubAllEnvs();
+            rmSync(testHome, { recursive: true, force: true });
+        };
+    });
+
     afterEach(() => {
         _resetSharedCursorModelsCacheForTests();
     });

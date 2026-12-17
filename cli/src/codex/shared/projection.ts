@@ -51,6 +51,28 @@ export class SharedCodexProjection {
 
     turnFor(id: string): string | undefined { return this.turns.get(id); }
     reset(): void { this.converter = new AppServerEventConverter(); this.emitted.clear(); }
+    /** A history snapshot contains both start and completion for each input.
+     * Publish its fork map in one metadata update, not one full-map RPC per item. */
+    private syncHistoryMetadata(): void {
+        if (!this.turns.size) return;
+        const previous = this.session.getMetadata();
+        const seen = new Set<string>();
+        const points: Record<string, true> = {};
+        let changed = false;
+        for (const [id, turnId] of this.turns) {
+            if (previous?.conversationHistoryTurns?.[id] !== turnId) changed = true;
+            if (seen.has(turnId)) continue;
+            seen.add(turnId);
+            points[id] = true;
+            if (previous?.conversationHistoryPoints?.[id] !== true) changed = true;
+        }
+        if (!changed) return;
+        const turns = Object.fromEntries(this.turns);
+        this.session.updateMetadata(metadata => ({ ...metadata,
+            conversationHistoryTurns: { ...metadata.conversationHistoryTurns, ...turns },
+            conversationHistoryPoints: { ...metadata.conversationHistoryPoints, ...points }
+        }));
+    }
     private send(body: Record<string, unknown>, key: string): void {
         if (this.emitted.has(key)) return;
         this.emitted.add(key);
@@ -121,14 +143,24 @@ export class SharedCodexProjection {
         if (!this.parentThreadId && (method === 'item/started' || method === 'item/completed') && item.type === 'userMessage') {
             const id = string(item.clientId ?? item.clientUserMessageId) ?? (itemId ? `codex:${this.threadId}:user:${itemId}` : undefined);
             if (id) {
-                const firstInTurn = turnId ? [...this.turns].find(([, value]) => value === turnId)?.[0] : undefined;
+                const changed = turnId && this.turns.get(id) !== turnId;
                 if (turnId) this.turns.set(id, turnId);
-                await this.committed(id);
-                const text = inputText(item.content);
-                if (text) this.session.sendUserMessage(text, undefined, id);
-                this.session.updateMetadata(metadata => ({ ...metadata, conversationHistoryTurns: Object.fromEntries(this.turns),
-                    ...(turnId && (!firstInTurn || firstInTurn === id) ? { conversationHistoryPoints: { ...metadata.conversationHistoryPoints, [id]: true } } : {})
-                }));
+                const commitKey = `user-commit:${id}`;
+                if (!this.emitted.has(commitKey)) {
+                    await this.committed(id);
+                    this.emitted.add(commitKey);
+                }
+                // An early item/started may not include content. Keep the
+                // completed text eligible even when acceptance was recorded.
+                const textKey = `user-text:${id}`;
+                if (!this.emitted.has(textKey)) {
+                    const text = inputText(item.content);
+                    if (text) {
+                        this.session.sendUserMessage(text, undefined, id);
+                        this.emitted.add(textKey);
+                    }
+                }
+                if (changed && !fromHistory) this.syncHistoryMetadata();
             }
         }
         if (this.parentThreadId && (method === 'turn/started' || method === 'turn/completed')) {
@@ -239,6 +271,7 @@ export class SharedCodexProjection {
                 }
             }
         }
+        this.syncHistoryMetadata();
         // Repair sessions created while remote title projection was missing.
         // Recheck inside the metadata lock: live updates may still be queued,
         // and a replay must never replace an existing or newer display title.

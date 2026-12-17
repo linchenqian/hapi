@@ -326,7 +326,7 @@ object MessageWindowLogic {
         if (previous.syncGeneration != generation) {
             previous
         } else {
-            previous.copy(isSyncingTail = false, warning = warning)
+            previous.copy(isSyncingTail = false, tailSyncFailed = warning != null, warning = warning)
         }
 
     /**
@@ -525,7 +525,10 @@ object MessageWindowLogic {
     fun ingestIncoming(previous: MessageWindowState, incoming: List<WindowMessage>): MessageWindowState {
         if (incoming.isEmpty()) return previous
         val merged = mergeIntoWindow(previous, incoming, advanceTailRevision = true)
-        if (merged.epoch == null || merged.requiresLatestReset) {
+        // A live frame can arrive ahead of the REST page filling a replay
+        // gap. Render it now but don't checkpoint past a missing page, even
+        // if that page failed and has to be retried later.
+        if (merged.epoch == null || merged.requiresLatestReset || merged.isSyncingTail || merged.tailSyncFailed) {
             return merged
         }
         val incomingNewest = derivePosition(incoming, PositionEnd.Newest)
@@ -551,7 +554,11 @@ object MessageWindowLogic {
         if (localId.isEmpty()) return previous
         var changed = false
         val messages = previous.messages.map { message ->
-            if (message.localId != localId || message.status == status) {
+            // The POST may settle after a server echo, queue transition or
+            // consumption. Only an unconfirmed local send belongs to the POST.
+            if (message.localId != localId || message.status == status ||
+                !message.isOptimistic || message.invokedAtOrNull != null ||
+                message.status == MessageStatus.Indeterminate) {
                 message
             } else {
                 changed = true
@@ -567,7 +574,8 @@ object MessageWindowLogic {
         val ids = localIds.toSet()
         var changed = false
         val messages = previous.messages.map { message ->
-            if (message.localId == null || message.localId !in ids || message.status == MessageStatus.Indeterminate) {
+            if (message.localId == null || message.localId !in ids || !message.isQueuedForInvocation ||
+                message.status == MessageStatus.Indeterminate) {
                 message
             } else {
                 changed = true
@@ -611,7 +619,7 @@ object MessageWindowLogic {
         var changed = false
         val updated = previous.messages.map { message ->
             val localId = message.localId
-            if (localId == null || localId !in idSet || message.status == MessageStatus.Failed) {
+            if (localId == null || localId !in idSet) {
                 return@map message
             }
             val needsStatus = message.status != MessageStatus.Sent
@@ -635,7 +643,8 @@ object MessageWindowLogic {
     private fun isQueuedReconcileCandidate(message: WindowMessage): Boolean {
         if (message.localId == null || !message.isQueuedForInvocation) return false
         if (!message.isOptimistic) return true
-        return message.status == MessageStatus.Queued || message.status == MessageStatus.Sent
+        return message.status == MessageStatus.Queued || message.status == MessageStatus.Sent ||
+            message.status == MessageStatus.Indeterminate
     }
 
     /** Candidate localIds for the queued-state round trip, in window order. */

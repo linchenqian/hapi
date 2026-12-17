@@ -123,7 +123,7 @@ class OkHttpSseTransport(
 
     private val client: OkHttpClient = baseClient.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .connectTimeout(ReconnectPolicy.CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .connectTimeout(ReconnectPolicy.SOCKET_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .cache(null)
         .dispatcher(Dispatcher())
         .build()

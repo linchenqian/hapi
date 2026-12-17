@@ -31,7 +31,7 @@ import {
     countMessages,
     markMessagesInvoked,
     markMessagesIndeterminate,
-    setMessagesDeliveryState,
+    transitionMessagesDeliveryState,
     markUninvokedImmediateMessages,
     mergeSessionMessages,
     moveUninvokedScheduledMessages,
@@ -212,7 +212,7 @@ export class MessageStore {
     }
 
     setMessagesDeliveryState(sessionId: string, localIds: string[], state: 'queued' | 'dispatching' | 'indeterminate'): number {
-        return setMessagesDeliveryState(this.db, sessionId, localIds, state)
+        return transitionMessagesDeliveryState(this.db, sessionId, localIds, state).length
     }
 
     markUninvokedImmediateMessages(sessionId: string, invokedAt: number): string[] {

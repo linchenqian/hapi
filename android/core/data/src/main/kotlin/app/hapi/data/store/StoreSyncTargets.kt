@@ -42,7 +42,14 @@ class StoreSyncTargets(
     private val onHandshakeEvent: (SseSubscriptionKey, String?) -> Unit = { _, _ -> },
 ) : SyncTargets {
 
-    private val windowEvents: Channel<Pair<SseSubscriptionKey, SyncEvent>>? =
+    // The gap marker must enter the same FIFO as live rows. Otherwise a new
+    // row can move the cursor past the messages missing from the replay.
+    private sealed interface WindowWork {
+        data class Event(val pipe: SseSubscriptionKey, val event: SyncEvent) : WindowWork
+        data class Resume(val sessionId: String, val gap: Boolean) : WindowWork
+    }
+
+    private val windowEvents: Channel<WindowWork>? =
         if (messageWindows == null) null else Channel(Channel.UNLIMITED)
 
     init {
@@ -50,9 +57,18 @@ class StoreSyncTargets(
         val windows = messageWindows
         if (channel != null && windows != null) {
             scope.launch {
-                for ((eventScope, event) in channel) {
+                for (work in channel) {
                     try {
-                        deliverToWindow(windows, eventScope, event)
+                        when (work) {
+                            is WindowWork.Event -> deliverToWindow(windows, work.pipe, work.event)
+                            is WindowWork.Resume -> {
+                                val store = windows.peek(work.sessionId) ?: continue
+                                val state = store.state.value
+                                if (work.gap || (state.tailSyncFailed && !state.isSyncingTail)) {
+                                    store.recoverAfterGap()
+                                }
+                            }
+                        }
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (_: Exception) {
@@ -67,7 +83,7 @@ class StoreSyncTargets(
     override fun onSessionEvent(scope: SseSubscriptionKey, event: SyncEvent) {
         sessions.applySessionEvent(scope, event)
         if (event is SyncEvent.SessionRemoved) {
-            windowEvents?.trySend(scope to event)
+            windowEvents?.trySend(WindowWork.Event(scope, event))
         }
     }
 
@@ -76,7 +92,7 @@ class StoreSyncTargets(
     }
 
     override fun onMessageEvent(scope: SseSubscriptionKey, event: SyncEvent) {
-        windowEvents?.trySend(scope to event)
+        windowEvents?.trySend(WindowWork.Event(scope, event))
 
         // Session-list bookkeeping is a global-pipe concern only.
         if (scope !is SseSubscriptionKey.Global) return
@@ -105,7 +121,16 @@ class StoreSyncTargets(
         onHandshakeEvent(scope, subscriptionId)
     }
 
+    override fun onResumeOk(scope: SseSubscriptionKey) {
+        if (scope is SseSubscriptionKey.Session) {
+            windowEvents?.trySend(WindowWork.Resume(scope.sessionId, gap = false))
+        }
+    }
+
     override fun requestFullResync(scope: SseSubscriptionKey) {
+        if (scope is SseSubscriptionKey.Session) {
+            windowEvents?.trySend(WindowWork.Resume(scope.sessionId, gap = true))
+        }
         this.scope.launch {
             try {
                 sessions.fullResync()
@@ -119,21 +144,6 @@ class StoreSyncTargets(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (_: Exception) {
-            }
-            // A session-pipe gap means that window's replay is unproven:
-            // catch up past any in-flight sync (web `resyncMessages`) AND
-            // reconcile queued optimistic sends against the hub verdict
-            // (web `queued-state-reconciliation` — the drain includes the
-            // ensureAfterCurrent tail sync).
-            if (scope is SseSubscriptionKey.Session) {
-                val store = messageWindows?.peek(scope.sessionId) ?: return@launch
-                try {
-                    store.reconcileQueuedState()
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (_: Exception) {
-                    // Failure lands in the window's warning state.
-                }
             }
         }
     }
@@ -160,7 +170,7 @@ class StoreSyncTargets(
                 is SyncEvent.MessagesConsumed -> store.markConsumed(event.localIds, event.invokedAt)
                 is SyncEvent.MessagesIndeterminate -> store.markIndeterminate(event.localIds)
                 is SyncEvent.MessagesRequeued -> store.markRequeued(event.localIds)
-                is SyncEvent.MessageCancelled -> store.removeMessage(event.messageId)
+                is SyncEvent.MessageCancelled -> store.onMessageEvent(event)
                 else -> Unit
             }
         }

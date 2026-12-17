@@ -1,5 +1,5 @@
 import { getReasoningStreamId } from '@hapi/protocol/messages'
-import type { ApiClient } from '@/api/client'
+import { ApiError, type ApiClient } from '@/api/client'
 import { normalizeDecryptedMessage } from '@/chat/normalize'
 import { reduceChatBlocks } from '@/chat/reducer'
 import { buildVisibleChatBlocks, isEligibleForToolGrouping } from '@/chat/toolGroups'
@@ -33,6 +33,8 @@ export type MessageWindowState = {
     newestSeq: number | null
     epoch: number | null
     isSyncingTail: boolean
+    retryableTailError: boolean
+    syncGeneration: number
     isLoadingMore: boolean
     warning: string | null
     viewMode: MessageViewMode
@@ -47,6 +49,8 @@ export const INITIAL_PAGE_SIZE = 20
 const AGENT_RUN_WINDOW_SIZE = 800
 const OLDER_LOAD_WINDOW_SIZE = 800
 const PAGE_SIZE = 200
+// A single scroll gesture must not start an unbounded history crawl.
+const MAX_CHILD_TRACE_PAGES = 16
 const CACHED_REENTRY_PAGE_SIZE = 20
 // ponytail: fixed budget suggested in #2045, not field-measured; tune from load timings.
 const INITIAL_CONTEXT_WAIT_MS = 500
@@ -63,7 +67,6 @@ type InternalState = MessageWindowState & {
     newestPositionSeq: number | null
     requiresLatestReset: boolean
     preferLatestOnActivation: boolean
-    syncGeneration: number
     olderGeneration: number
 }
 
@@ -82,6 +85,10 @@ type TailSyncController = {
     running: Promise<void> | null
     trailingRequested: boolean
     runningPrefersLatest: boolean
+    // Live rows may arrive ahead of a REST catch-up. Promote their high-water
+    // mark only after the entire missing interval has been reconciled.
+    liveHead: MessagePosition | null
+    hasGap: boolean
 }
 
 const states = new Map<string, InternalState>()
@@ -239,6 +246,7 @@ function createState(sessionId: string): InternalState {
         newestSeq: null,
         epoch: null,
         isSyncingTail: false,
+        retryableTailError: false,
         isLoadingMore: false,
         warning: null,
         viewMode: 'tail',
@@ -325,6 +333,15 @@ function setState(sessionId: string, next: InternalState, immediate = false): vo
     // flight; a reload during the reset must not resurrect removed messages.
     if (next.requiresLatestReset) {
         pendingPersistSessionIds.delete(sessionId)
+        if (next.epoch === null) {
+            // A structural invalidation clears storage right away. Restore
+            // only the outbox, including any late POST status changes, so a
+            // reload while offline retains the same retry handles.
+            persistState(sessionId, {
+                ...createState(sessionId),
+                messages: unconfirmedLocalMessages(next.messages)
+            })
+        }
     } else {
         schedulePersist(sessionId)
     }
@@ -399,6 +416,7 @@ function buildState(
         | 'hasMore'
         | 'epoch'
         | 'isSyncingTail'
+        | 'retryableTailError'
         | 'isLoadingMore'
         | 'warning'
         | 'viewMode'
@@ -542,14 +560,18 @@ function trimPreservingQueued(
             ...regularTrim.dropped.filter((message) => !parentIds.has(message.id)),
             ...agentRunTrim.dropped
         ],
-        // Pinned parents sit outside the contiguous window; paging older must
-        // resume from the window edge, not from them, or the gap is skipped.
-        oldest: derivePosition(kept, 'oldest')
+        // Pinned parents, traces and out-of-band queued rows can predate the
+        // contiguous window; using them as its edge skips trimmed chat rows.
+        oldest: derivePosition(regularTrim.kept, 'oldest') ?? derivePosition(kept, 'oldest')
     }
 }
 
 function optimisticMessage(message: DecryptedMessage): boolean {
     return Boolean(message.localId && message.id === message.localId)
+}
+
+function unconfirmedLocalMessages(messages: DecryptedMessage[]): DecryptedMessage[] {
+    return messages.filter(message => optimisticMessage(message) && message.invokedAt == null)
 }
 
 function shouldRetainWindowMessage(message: DecryptedMessage): boolean {
@@ -660,10 +682,6 @@ function applyLatestResponse(
     const { kept, dropped, oldest: oldestKept } = trimPreservingQueued(incoming, VISIBLE_WINDOW_SIZE, 'append')
     const snapshotHead = pagePosition(response.page.snapshotHeadAt, response.page.snapshotHeadSeq)
         ?? derivePosition(response.messages, 'newest')
-    const newestKept = derivePosition(kept, 'newest')
-    const newest = snapshotHead && newestKept
-        ? (comparePosition(snapshotHead, newestKept) >= 0 ? snapshotHead : newestKept)
-        : snapshotHead ?? newestKept
     const responseOldest = pagePosition(response.page.nextBeforeAt, response.page.nextBeforeSeq)
     const previousOldest = readPosition(previous.oldestPositionAt, previous.oldestPositionSeq)
     const oldest = dropped.length > 0
@@ -677,8 +695,8 @@ function applyLatestResponse(
         epoch: response.page.epoch,
         oldestPositionAt: oldest?.at ?? null,
         oldestPositionSeq: oldest?.seq ?? null,
-        newestPositionAt: newest?.at ?? null,
-        newestPositionSeq: newest?.seq ?? null,
+        newestPositionAt: snapshotHead?.at ?? null,
+        newestPositionSeq: snapshotHead?.seq ?? null,
         tailRevision: previous.tailRevision + 1,
         requiresLatestReset: false,
         isLoadingMore: options.replaceServerRows ? false : previous.isLoadingMore,
@@ -700,6 +718,7 @@ function beginTailSync(sessionId: string): number {
             // request is in flight, or a reset can mistake it for concurrent SSE.
             olderGeneration: previous.olderGeneration + 1,
             isSyncingTail: true,
+            retryableTailError: false,
             isLoadingMore: false,
             warning: null
         })
@@ -711,12 +730,23 @@ function isCurrentTailSync(sessionId: string, generation: number): boolean {
     return getState(sessionId).syncGeneration === generation
 }
 
-function finishTailSync(sessionId: string, generation: number, warning: string | null): void {
+function finishTailSync(sessionId: string, generation: number, warning: string | null, retryable = false): void {
     updateState(sessionId, (previous) => {
         if (previous.syncGeneration !== generation) {
             return previous
         }
-        return buildState(previous, { isSyncingTail: false, warning })
+        const controller = tailSyncControllers.get(sessionId)
+        if (controller) {
+            controller.hasGap = warning !== null || controller.trailingRequested
+        }
+        const live = controller?.liveHead
+        const cursor = getNewestCursor(previous)
+        const canAdvance = live && !controller?.hasGap && !previous.requiresLatestReset
+            && (!cursor || comparePosition(live, cursor) > 0)
+        return buildState(previous, {
+            isSyncingTail: false, warning, retryableTailError: retryable,
+            ...(canAdvance ? { newestPositionAt: live.at, newestPositionSeq: live.seq } : {})
+        })
     })
 }
 
@@ -895,12 +925,16 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
         finishTailSync(
             sessionId,
             generation,
-            error instanceof Error ? error.message : 'Failed to synchronize messages'
+            error instanceof Error ? error.message : 'Failed to synchronize messages',
+            error instanceof TypeError
+                || (error instanceof Error && error.name === 'TimeoutError')
+                || (error instanceof ApiError && (error.status === 408 || error.status >= 500))
         )
     }
 }
 
 function startTailSync(sessionId: string, controller: TailSyncController): Promise<void> {
+    controller.liveHead = null
     const runningPrefersLatest = getState(sessionId).preferLatestOnActivation
     const running = runTailSync(controller.api, sessionId)
     controller.running = running
@@ -1013,7 +1047,9 @@ export function syncTailMessages(
             api,
             running: null,
             trailingRequested: false,
-            runningPrefersLatest: false
+            runningPrefersLatest: false,
+            liveHead: null,
+            hasGap: false
         }
         tailSyncControllers.set(sessionId, controller)
     }
@@ -1021,10 +1057,7 @@ export function syncTailMessages(
     if (!controller.running) {
         return startTailSync(sessionId, controller)
     }
-    if (getState(sessionId).preferLatestOnActivation) {
-        if (controller.runningPrefersLatest) {
-            return controller.running
-        }
+    if (getState(sessionId).preferLatestOnActivation && !controller.runningPrefersLatest) {
         controller.trailingRequested = false
         return startTailSync(sessionId, controller)
     }
@@ -1062,11 +1095,48 @@ export async function fetchOlderMessages(
     }))
 
     try {
-        const response = await api.getMessages(sessionId, {
-            beforeAt: before.at,
-            beforeSeq: before.seq,
-            limit: PAGE_SIZE
-        })
+        let cursor = before
+        let buffered = createState(sessionId)
+        let response: MessagesResponse
+        // Child traces can span thousands of raw rows without adding a chat
+        // block. Do not ask the viewport to restore an anchor in such a page:
+        // there is no new DOM to acknowledge the load. Keep advancing within
+        // this attempt until conversation content or the scan limit arrives.
+        // Reuse the normal bounded window rather than accumulating every trace.
+        for (let page = 1; ; page++) {
+            response = await api.getMessages(sessionId, {
+                beforeAt: cursor.at,
+                beforeSeq: cursor.seq,
+                limit: PAGE_SIZE
+            })
+            if (getState(sessionId).olderGeneration !== generation) {
+                return { kind: 'stopped', reason: 'invalidated' }
+            }
+            if (initial.epoch !== null && response.page.epoch !== initial.epoch) break
+
+            const next = pagePosition(response.page.nextBeforeAt, response.page.nextBeforeSeq)
+            if (response.page.hasMore && (!next || comparePosition(next, cursor) >= 0)) {
+                throw new Error('Older message cursor did not advance')
+            }
+            buffered = mergeIntoWindow(buffered, response.messages, {
+                mode: 'prepend', regularLimit: OLDER_LOAD_WINDOW_SIZE
+            })
+            if (!response.page.hasMore || page >= MAX_CHILD_TRACE_PAGES) break
+            let hasChildTrace = false
+            const timelineRows = response.messages.filter((message) => {
+                if (isQueuedForInvocation(message)) return false
+                const normalized = normalizeDecryptedMessage(message)
+                if (isCodexAgentRunMessage(message) || normalized?.isSidechain) {
+                    hasChildTrace = true
+                    return false
+                }
+                return normalized !== null
+            })
+            // Ordinary filtered/meta pages must yield to the viewport's
+            // no-progress guard. Only child traces justify a look-behind.
+            if (!hasChildTrace || countNewRenderableMessages(getState(sessionId), timelineRows) > 0) break
+            cursor = next!
+        }
         if (getState(sessionId).olderGeneration !== generation) {
             return { kind: 'stopped', reason: 'invalidated' }
         }
@@ -1094,7 +1164,7 @@ export async function fetchOlderMessages(
         // expose rows that this state has already evicted.
         updateState(sessionId, (previous) => {
             if (previous.olderGeneration !== generation) return previous
-            addedRenderableCount = countNewRenderableMessages(previous, response.messages)
+            addedRenderableCount = countNewRenderableMessages(previous, buffered.messages)
             const nextHistoryVersion = previous.historyVersion + 1
             if (options.onBeforeApply && !options.onBeforeApply(nextHistoryVersion)) {
                 applyRejected = true
@@ -1104,7 +1174,7 @@ export async function fetchOlderMessages(
                     warning: null
                 })
             }
-            const merged = mergeIntoWindow(previous, response.messages, {
+            const merged = mergeIntoWindow(previous, buffered.messages, {
                 mode: 'prepend',
                 regularLimit: OLDER_LOAD_WINDOW_SIZE
             })
@@ -1177,10 +1247,15 @@ export function ingestIncomingMessages(sessionId: string, incoming: DecryptedMes
         let merged = mergeIntoWindow(previous, incoming, {
             advanceTailRevision: true
         })
-        if (merged.epoch === null || merged.requiresLatestReset) {
+        const incomingNewest = derivePosition(incoming, 'newest')
+        const controller = tailSyncControllers.get(sessionId)
+        if (controller && merged.isSyncingTail && incomingNewest) {
+            if (!controller.liveHead || comparePosition(incomingNewest, controller.liveHead) > 0) {
+                controller.liveHead = incomingNewest
+            }
             return merged
         }
-        const incomingNewest = derivePosition(incoming, 'newest')
+        if (merged.epoch === null || merged.requiresLatestReset || controller?.hasGap) return merged
         const currentNewest = getNewestCursor(merged)
         const newest = incomingNewest && (!currentNewest || comparePosition(incomingNewest, currentNewest) > 0)
             ? incomingNewest
@@ -1258,6 +1333,12 @@ export function invalidateMessageWindow(sessionId: string): void {
     markMessageWindowForLatestReset(sessionId, previous.messages)
 }
 
+/** A structural change can remove any stored row, but not an unconfirmed
+ * local send or its attachment retry surface. */
+export function resetServerMessages(sessionId: string): void {
+    markMessageWindowForLatestReset(sessionId, unconfirmedLocalMessages(getState(sessionId).messages))
+}
+
 /**
  * Apply the known local effect of a successful Rewind before the server
  * snapshot arrives. Rewind removes the boundary message and every later row;
@@ -1278,11 +1359,13 @@ export function rewindMessageWindow(sessionId: string, messageLocalId: string): 
         // The boundary may be outside the current latest window. Without a
         // local boundary, retaining rows could show messages removed by the
         // rewind until the authoritative tail sync completes.
-        clearMessageWindow(sessionId)
+        resetServerMessages(sessionId)
         return
     }
 
-    const messages = previous.messages.slice(0, boundaryIndex)
+    const messages = previous.messages.filter((message, index) =>
+        index < boundaryIndex || (index > boundaryIndex && optimisticMessage(message) && message.invokedAt == null)
+    )
 
     markMessageWindowForLatestReset(sessionId, messages)
 }
@@ -1355,6 +1438,7 @@ export function updateMessageStatus(sessionId: string, localId: string, status: 
         let changed = false
         const messages = previous.messages.map((message) => {
             if (message.localId !== localId || message.status === status) return message
+            if (message.invokedAt != null && status !== 'sent') return message
             changed = true
             return { ...message, status }
         })
@@ -1362,11 +1446,11 @@ export function updateMessageStatus(sessionId: string, localId: string, status: 
     })
 }
 
-export function removeOptimisticMessage(sessionId: string, localId: string): void {
+export function removeOptimisticMessage(sessionId: string, localId: string, messageId = localId): void {
     if (!localId) return
     updateState(sessionId, (previous) => {
         const messages = previous.messages.filter(
-            (message) => message.localId !== localId && message.id !== localId
+            (message) => message.localId !== localId && message.id !== localId && message.id !== messageId
         )
         return messages.length === previous.messages.length
             ? previous
@@ -1380,7 +1464,7 @@ export function markMessagesIndeterminate(sessionId: string, localIds: string[])
     updateState(sessionId, (previous) => {
         let changed = false
         const messages = previous.messages.map((message) => {
-            if (!message.localId || !idSet.has(message.localId) || message.deliveryState === 'indeterminate') {
+            if (!message.localId || !idSet.has(message.localId) || message.invokedAt !== null || message.deliveryState === 'indeterminate') {
                 return message
             }
             changed = true
@@ -1426,7 +1510,7 @@ export function markMessagesConsumed(
     updateState(sessionId, (previous) => {
         let changed = false
         const updated = previous.messages.map((message) => {
-            if (!message.localId || !idSet.has(message.localId) || message.status === 'failed') {
+            if (!message.localId || !idSet.has(message.localId)) {
                 return message
             }
             const needsStatus = message.status !== 'sent'

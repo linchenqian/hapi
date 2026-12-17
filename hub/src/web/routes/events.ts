@@ -142,6 +142,8 @@ export function createEventsRoutes(
             }
         })
 
+        response.headers.set('X-Accel-Buffering', 'no')
+        response.headers.set('Cache-Control', 'no-store, no-transform')
         return compressSseResponse(response, c.req.header('Accept-Encoding'))
     })
 

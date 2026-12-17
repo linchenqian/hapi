@@ -24,6 +24,7 @@ class MessageMergeTest {
         seq: Long? = null,
         invokedAt: OptionalField<Long?> = OptionalField.Present(null),
         status: MessageStatus? = null,
+        text: String = id,
     ): WindowMessage = WindowMessage(
         wire = DecryptedMessage(
             id = id,
@@ -35,7 +36,7 @@ class MessageMergeTest {
                 put("role", "user")
                 put("content", buildJsonObject {
                     put("type", "text")
-                    put("text", id)
+                    put("text", text)
                 })
             },
         ),
@@ -63,14 +64,36 @@ class MessageMergeTest {
             status = MessageStatus.Sent,
         )
         // Server row WITHOUT a localId echo, 9 999 ms away by position.
-        val server = userRow("srv-9", createdAt = 19_999, seq = 9, invokedAt = OptionalField.Absent)
+        val server = userRow("srv-9", createdAt = 19_999, seq = 9, invokedAt = OptionalField.Absent, text = "local-1")
         val merged = MessageMerge.mergeMessages(listOf(optimistic), listOf(server))
         assertEquals(listOf("srv-9"), merged.map { it.id })
 
         // At exactly 10 000 ms the fallback does not fire.
-        val far = userRow("srv-far", createdAt = 20_000, seq = 10, invokedAt = OptionalField.Absent)
+        val far = userRow("srv-far", createdAt = 20_000, seq = 10, invokedAt = OptionalField.Absent, text = "local-1")
         val kept = MessageMerge.mergeMessages(listOf(optimistic), listOf(far))
         assertEquals(listOf("local-1", "srv-far"), kept.map { it.id })
+    }
+
+    @Test
+    fun `nearby distinct sends survive and one unkeyed echo cannot consume two sends`() {
+        val a = userRow("a", 1000, "a", status = MessageStatus.Sent, text = "ok")
+        val b = userRow("b", 1001, "b", status = MessageStatus.Sent, text = "ok")
+        val different = userRow("other", 1002)
+        val keyed = userRow("keyed", 1003, localId = "another", text = "ok")
+        val echo = userRow("echo", 1004, text = "ok")
+        val rows = MessageMerge.mergeMessages(listOf(a, b), listOf(different, keyed, echo))
+        assertEquals(listOf("b", "other", "keyed", "echo"), rows.map { it.id })
+        assertEquals(rows, MessageMerge.mergeMessages(rows, listOf(echo)))
+    }
+
+    @Test
+    fun `stored echo repairs failed optimistic row and late POST cannot regress it`() {
+        val failed = userRow("a", 1000, "a", status = MessageStatus.Failed)
+        val echo = userRow("stored", 1001, "a")
+        val merged = MessageMerge.mergeMessages(listOf(failed), listOf(echo))
+        assertEquals(MessageStatus.Sent, merged.single().status)
+        val window = MessageWindowLogic.createState("session").copy(messages = merged)
+        assertEquals(window, MessageWindowLogic.updateStatus(window, "a", MessageStatus.Failed))
     }
 
     @Test

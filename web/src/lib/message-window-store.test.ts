@@ -19,8 +19,10 @@ import {
     ingestIncomingMessages,
     invalidateMessageWindow,
     markMessagesConsumed,
+    markMessagesIndeterminate,
     reconcileQueuedLocalIds,
     removeOptimisticMessage,
+    resetServerMessages,
     rewindMessageWindow,
     setMessageViewMode,
     syncTailMessages,
@@ -477,6 +479,30 @@ describe('message tail synchronization', () => {
         rewindMessageWindow(id, 'boundary-not-loaded')
 
         expect(getMessageWindowState(id).messages).toEqual([])
+    })
+
+    it('discards invalidated history without losing local sends or failed attachment retries', async () => {
+        const id = sessionId('invalidated-local-send')
+        const old = makeAgentMessage({ id: 'old', seq: 1, at: 1000 })
+        const pending = makeUserMessage({ id: 'a', localId: 'a', status: 'sending', invokedAt: null })
+        const failed = makeUserMessage({ id: 'b', localId: 'b', status: 'failed', invokedAt: null })
+        ingestIncomingMessages(id, [old])
+        appendOptimisticMessage(id, pending)
+        appendOptimisticMessage(id, failed)
+        resetServerMessages(id)
+        expect(getMessageWindowState(id).messages).toEqual([pending, failed])
+        // A reload before the latest snapshot arrives must keep these, not
+        // restore the invalidated server rows or lose an attachment retry.
+        const key = `hapi:message-window:v2:${id}`
+        const persisted = () => JSON.parse(sessionStorage.getItem(key) ?? 'null')
+        expect(persisted()).toMatchObject({
+            messages: [{ id: 'a', status: 'sending' }, { id: 'b', status: 'failed' }], epoch: null
+        })
+        updateMessageStatus(id, 'a', 'failed')
+        expect(persisted().messages[0].status).toBe('failed')
+        const echo = makeUserMessage({ id: 'stored', seq: 2, localId: 'a', invokedAt: null })
+        await syncTailMessages(createApi(vi.fn().mockResolvedValue(latestResponse([echo]))), id)
+        expect(getMessageWindowState(id).messages.map(message => message.id)).toEqual(['b', 'stored'])
     })
 
     it('deduplicates delayed rewind events across consecutive boundaries', async () => {
@@ -997,6 +1023,54 @@ describe('message tail synchronization', () => {
         ])
     })
 
+    it('resumes at the last confirmed page after an interrupted catch-up, even when newer live rows arrive', async () => {
+        const id = sessionId('forward-sse-gap')
+        const row = (seq: number) => makeAgentMessage({ id: String(seq), seq, at: seq * 1000 })
+        const interrupted = deferred<MessagesResponse>()
+        const getMessages = vi.fn()
+            .mockResolvedValueOnce(latestResponse([row(1)]))
+            .mockResolvedValueOnce(afterResponse([row(2)], {
+                nextAfterAt: 2000, nextAfterSeq: 2, snapshotHeadAt: 3000, snapshotHeadSeq: 3, hasMore: true
+            }))
+            .mockReturnValueOnce(interrupted.promise)
+            .mockResolvedValueOnce(afterResponse([row(3), row(4), row(5)], {
+                nextAfterAt: 5000, nextAfterSeq: 5, snapshotHeadAt: 5000, snapshotHeadSeq: 5
+            }))
+        const api = createApi(getMessages)
+        await syncTailMessages(api, id)
+        const catchingUp = syncTailMessages(api, id)
+        ingestIncomingMessages(id, [row(4)])
+        await vi.waitFor(() => expect(getMessages).toHaveBeenCalledTimes(3))
+        interrupted.reject(new TypeError('Network error'))
+        await catchingUp
+        ingestIncomingMessages(id, [row(5)])
+        await syncTailMessages(api, id)
+        expect(getMessages.mock.calls[3]?.[1]).toMatchObject({ afterAt: 2000, afterSeq: 2 })
+        expect(getMessageWindowState(id).messages.map(message => message.seq)).toEqual([1, 2, 3, 4, 5])
+    })
+
+    it('bridges the gap between a cached re-entry request and the session handshake', async () => {
+        const id = sessionId('cached-reentry-sse-gap')
+        const row = (seq: number) => makeAgentMessage({ id: String(seq), seq, at: seq * 1000 })
+        const latest = deferred<MessagesResponse>()
+        const getMessages = vi.fn()
+            .mockResolvedValueOnce(latestResponse([row(1)]))
+            .mockReturnValueOnce(latest.promise)
+            .mockResolvedValueOnce(afterResponse([row(2), row(3)], {
+                nextAfterAt: 3000, nextAfterSeq: 3, snapshotHeadAt: 3000, snapshotHeadSeq: 3
+            }))
+        const api = createApi(getMessages)
+        await syncTailMessages(api, id)
+        activateMessageWindow(id)
+        const reentry = syncTailMessages(api, id)
+        const handshake = syncTailMessages(api, id, { ensureAfterCurrent: true })
+        ingestIncomingMessages(id, [row(3)])
+        latest.resolve(latestResponse([row(1)]))
+        await Promise.all([reentry, handshake])
+        expect(getMessages.mock.calls[2]?.[1]).toMatchObject({ afterAt: 1000, afterSeq: 1 })
+        expect(getMessageWindowState(id).messages.map(message => message.seq)).toEqual([1, 2, 3])
+    })
+
     it('invalidates an in-flight incremental request when re-entry prioritizes latest', async () => {
         const id = sessionId('reentry-in-flight')
         const cached = makeAgentMessage({ id: 'cached', seq: 40, at: 40_000 })
@@ -1341,6 +1415,18 @@ describe('history view and older pagination', () => {
         expect(getMessageWindowState(id).messages).toHaveLength(VISIBLE_WINDOW_SIZE + 2)
     })
 
+    it('does not skip an evicted page when the queue pins a much older row', async () => {
+        const id = sessionId('pinned-queue-history')
+        const pinned = makeUserMessage({ id: 'pinned', localId: 'local', seq: 1, createdAt: 1, invokedAt: null })
+        ingestIncomingMessages(id, [pinned, ...Array.from({ length: 400 }, (_, n) =>
+            makeAgentMessage({ id: String(n + 100), seq: n + 100, at: n + 100 })
+        )])
+        const getMessages = vi.fn().mockResolvedValue(beforeResponse([], { nextBeforeAt: null, nextBeforeSeq: null }))
+        await fetchOlderMessages(createApi(getMessages), id)
+        expect(getMessages).toHaveBeenCalledWith(id, { beforeAt: 101, beforeSeq: 101, limit: 200 })
+        expect(getMessageWindowState(id).messages).toContainEqual(pinned)
+    })
+
     it('falls back to a latest request after the bounded history window overflows', async () => {
         const id = sessionId('history-overflow')
         const initial = makeAgentMessage({ id: 'initial', seq: 1, at: 1 })
@@ -1461,7 +1547,7 @@ describe('history view and older pagination', () => {
         })
     })
 
-    it('advances through hidden older rows without retaining them in the visible window', async () => {
+    it('pauses after a fully filtered meta page and resumes on the next user request', async () => {
         const id = sessionId('hidden-older-page')
         const latest = makeAgentMessage({ id: 'latest', seq: 10, at: 10_000 })
         const hidden = makeHiddenAgentMessage({ id: 'hidden', seq: 9, at: 9_000 })
@@ -1488,13 +1574,10 @@ describe('history view and older pagination', () => {
         const api = createApi(getMessages)
         await syncTailMessages(api, id)
 
-        const hiddenOutcome = await fetchOlderMessages(api, id)
-        expect(hiddenOutcome).toMatchObject({
-            kind: 'applied',
-            addedRenderableCount: 0
-        })
-        expect(getMessageWindowState(id).messages.map((message) => message.id)).toEqual(['latest'])
-
+        const filtered = await fetchOlderMessages(api, id)
+        expect(filtered).toMatchObject({ kind: 'applied', addedRenderableCount: 0, hasMore: true })
+        expect(getMessages).toHaveBeenCalledTimes(2)
+        expect(getMessageWindowState(id).messages).toEqual([latest])
         const visibleOutcome = await fetchOlderMessages(api, id)
         expect(visibleOutcome).toMatchObject({
             kind: 'applied',
@@ -1505,6 +1588,106 @@ describe('history view and older pagination', () => {
             beforeSeq: 9
         })
         expect(getMessageWindowState(id).messages.map((message) => message.id)).toEqual(['older', 'latest'])
+    })
+
+    it('crosses a long child-trace run in one load without an invisible render acknowledgement', async () => {
+        const id = sessionId('older-child-flood')
+        const getMessages = vi.fn().mockResolvedValueOnce(latestResponse([
+            makeAgentMessage({ id: 'latest', seq: 2_000, at: 2_000 })
+        ], { epoch: 4, hasMore: true, nextBeforeAt: 2_000, nextBeforeSeq: 2_000 }))
+        for (let page = 0; page < 6; page++) {
+            const first = 1_800 - page * 200
+            const traces = Array.from({ length: 200 }, (_, index) => {
+                const seq = first + index
+                const message = makeAgentRunMessage(`trace-${seq}`, seq, seq)
+                message.content = { role: 'agent', content: { type: 'codex', data: {
+                    type: 'agent-run-trace', agentId: 'child', cardId: 'child-card',
+                    message: { type: 'message', message: 'child history' }
+                } } }
+                return message
+            })
+            getMessages.mockResolvedValueOnce(beforeResponse(traces, {
+                epoch: 4, hasMore: true, nextBeforeAt: first, nextBeforeSeq: first
+            }))
+        }
+        getMessages.mockResolvedValueOnce(beforeResponse([
+            makeAgentMessage({ id: 'old-conversation', seq: 1, at: 1 })
+        ], { epoch: 4, hasMore: false, nextBeforeAt: 1, nextBeforeSeq: 1 }))
+        const api = createApi(getMessages)
+        await syncTailMessages(api, id)
+        const onBeforeApply = vi.fn(() => true)
+        const beforeVersion = getMessageWindowState(id).historyVersion
+
+        const outcome = await fetchOlderMessages(api, id, { onBeforeApply })
+
+        expect(outcome).toMatchObject({ kind: 'applied', hasMore: false })
+        expect(getMessages).toHaveBeenCalledTimes(8)
+        expect(onBeforeApply).toHaveBeenCalledTimes(1)
+        expect(getMessageWindowState(id).historyVersion).toBe(beforeVersion + 1)
+        const window = getMessageWindowState(id)
+        expect(window.messages.map(message => message.id)).toContain('old-conversation')
+        expect(window.messages.map(message => message.id)).toContain('latest')
+        expect(window.messages.length).toBeLessThanOrEqual(802)
+        expect(window.isLoadingMore).toBe(false)
+    })
+
+    it('rejects a non-advancing hidden-page cursor instead of looping forever', async () => {
+        const id = sessionId('older-cursor-stalled')
+        const getMessages = vi.fn()
+            .mockResolvedValueOnce(latestResponse([
+                makeAgentMessage({ id: 'latest', seq: 10, at: 10_000 })
+            ], { epoch: 4, hasMore: true, nextBeforeAt: 10_000, nextBeforeSeq: 10 }))
+            .mockResolvedValueOnce(beforeResponse([
+                makeHiddenAgentMessage({ id: 'hidden', seq: 9, at: 9_000 })
+            ], { epoch: 4, hasMore: true, nextBeforeAt: 10_000, nextBeforeSeq: 10 }))
+        const api = createApi(getMessages)
+        await syncTailMessages(api, id)
+        const outcome = await fetchOlderMessages(api, id)
+        expect(outcome.kind).toBe('failed')
+        expect(getMessages).toHaveBeenCalledTimes(2)
+        expect(getMessageWindowState(id)).toMatchObject({ isLoadingMore: false, hasMore: true })
+    })
+
+    it('caps automatic child-trace look-behind and resumes at the next cursor', async () => {
+        const id = sessionId('bounded-traces')
+        const getMessages = vi.fn().mockResolvedValueOnce(latestResponse([
+            makeAgentMessage({ id: 'latest', seq: 100, at: 100 })
+        ], { hasMore: true, nextBeforeAt: 100, nextBeforeSeq: 100 }))
+        for (let seq = 99; seq >= 84; seq--) {
+            getMessages.mockResolvedValueOnce(beforeResponse([makeAgentRunMessage('child-' + seq, seq, seq)], {
+                hasMore: true, nextBeforeAt: seq, nextBeforeSeq: seq
+            }))
+        }
+        getMessages.mockResolvedValueOnce(beforeResponse([
+            makeAgentMessage({ id: 'earlier', seq: 83, at: 83 })
+        ], { nextBeforeAt: 83, nextBeforeSeq: 83 }))
+        const api = createApi(getMessages)
+        await syncTailMessages(api, id)
+        expect(await fetchOlderMessages(api, id)).toMatchObject({ kind: 'applied', hasMore: true })
+        expect(getMessages).toHaveBeenCalledTimes(17)
+        await fetchOlderMessages(api, id)
+        expect(getMessages).toHaveBeenLastCalledWith(id, { beforeAt: 84, beforeSeq: 84, limit: 200 })
+        expect(getMessageWindowState(id).messages[0]?.id).toBe('earlier')
+    })
+
+    it('invalidates a trace-page scan before it can fetch another page or change the window', async () => {
+        const id = sessionId('older-trace-invalidated')
+        const pending = deferred<MessagesResponse>()
+        const getMessages = vi.fn()
+            .mockResolvedValueOnce(latestResponse([
+                makeAgentMessage({ id: 'latest', seq: 10, at: 10_000 })
+            ], { epoch: 4, hasMore: true, nextBeforeAt: 10_000, nextBeforeSeq: 10 }))
+            .mockImplementationOnce(() => pending.promise)
+        const api = createApi(getMessages)
+        await syncTailMessages(api, id)
+        const loading = fetchOlderMessages(api, id)
+        invalidateMessageWindow(id)
+        pending.resolve(beforeResponse([makeAgentRunMessage('trace', 9, 9_000)], {
+            epoch: 4, hasMore: true, nextBeforeAt: 9_000, nextBeforeSeq: 9
+        }))
+        expect(await loading).toEqual({ kind: 'stopped', reason: 'invalidated' })
+        expect(getMessages).toHaveBeenCalledTimes(2)
+        expect(getMessageWindowState(id).messages.map(message => message.id)).not.toContain('trace')
     })
 
     it('discards an older response invalidated by a concurrent epoch reset', async () => {
@@ -1737,6 +1920,19 @@ describe('history view and older pagination', () => {
 })
 
 describe('optimistic and queued-message operations', () => {
+    it.each(['sending', 'failed'] as const)('accepts a late ack on a %s row and ignores stale dispatches', (status) => {
+        const id = sessionId('post-races-invocation')
+        appendOptimisticMessage(id, makeUserMessage({
+            id: 'local', localId: 'local', invokedAt: null, status
+        }))
+        markMessagesConsumed(id, ['local'], 3000)
+        updateMessageStatus(id, 'local', 'queued')
+        markMessagesIndeterminate(id, ['local'])
+        const message = getMessageWindowState(id).messages[0]!
+        expect(message).toMatchObject({ status: 'sent', invokedAt: 3000 })
+        expect(message.deliveryState).toBeUndefined()
+    })
+
     it('replaces an optimistic row by localId and updates status in the canonical collection', () => {
         const id = sessionId('optimistic-replace')
         appendOptimisticMessage(id, makeUserMessage({

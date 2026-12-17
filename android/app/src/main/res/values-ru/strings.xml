@@ -253,7 +253,10 @@
     <string name="chat_open_settings">Настройки сессии</string>
     <string name="chat_session_actions">Действия с сессией</string>
     <string name="chat_scratchlist_badge">Заметки</string>
-    <string name="chat_inactive_bar">Сессия неактивна — отправьте сообщение, чтобы возобновить, или</string>
+    <string name="chat_resume_placeholder">Отправьте сообщение, чтобы продолжить…</string>
+    <string name="chat_delivery_unknown">Доставка не подтверждена</string>
+    <string name="chat_delivery_pending">Доставка пока не подтверждена. Проверьте позже.</string>
+    <string name="chat_queue_missing">Этого сообщения уже нет в очереди.</string>
     <string name="chat_retry">Повторить</string>
     <string name="chat_loading_messages">Загрузка сообщений…</string>
     <string name="chat_loading_older">Загрузка старых сообщений…</string>
@@ -655,4 +658,9 @@
 <string name="update_error_apk">Проверка пакета не пройдена (хеш, версия, имя пакета или подпись). Загрузите снова. Ничего не установлено.</string>
 <string name="update_error_install">Не удалось открыть установщик Android. Проверьте настройки безопасности.</string>
 <string name="update_error_permission">Разрешите HAPI установку неизвестных приложений в настройках Android и нажмите Установить. Ограничения устройства могут блокировать установку.</string>
+<string name="chat_media_download">Сохранить файл</string>
+<string name="chat_media_saving">Сохранение…</string>
+<string name="chat_media_saved">Файл сохранён</string>
+<string name="chat_media_save_failed">Не удалось сохранить. Проверьте соединение и повторите.</string>
+<string name="chat_media_unavailable">Загрузка файла недоступна.</string>
 </resources>

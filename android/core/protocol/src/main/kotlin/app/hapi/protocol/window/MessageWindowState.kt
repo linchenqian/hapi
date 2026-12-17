@@ -76,6 +76,8 @@ data class MessageWindowState(
     /** Cached server epoch; null until the first page (or after invalidation). */
     val epoch: Long? = null,
     val isSyncingTail: Boolean = false,
+    /** Separate from the shared warning, which history paging may clear. */
+    val tailSyncFailed: Boolean = false,
     val isLoadingMore: Boolean = false,
     val warning: String? = null,
     val viewMode: MessageViewMode = MessageViewMode.Tail,

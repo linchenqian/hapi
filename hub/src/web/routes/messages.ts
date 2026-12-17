@@ -3,6 +3,8 @@ import { MessagesQuerySchema, QueuedStateRequestSchema, SendMessageRequestSchema
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
+import { NativeHistoryUnavailable } from '../../sync/codexHistoryView'
+import { DesktopLeaseReleasingError } from '../../sync/desktopLeaseRelease'
 
 export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
@@ -34,13 +36,20 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
         const until = parsed.data.untilAt !== undefined && parsed.data.untilSeq !== undefined
             ? { at: parsed.data.untilAt, seq: parsed.data.untilSeq }
             : null
-        return c.json(engine.getMessagesPage(sessionId, {
-            limit,
-            before,
-            after,
-            until,
-            epoch: parsed.data.epoch ?? null
-        }))
+        try {
+            return c.json(await engine.getConversationPage(sessionId, {
+                limit,
+                before,
+                after,
+                until,
+                epoch: parsed.data.epoch ?? null
+            }))
+        } catch (error) {
+            if (error instanceof NativeHistoryUnavailable) {
+                return c.json({ error: error.message, code: 'native_history_unavailable' }, 503)
+            }
+            throw error
+        }
     })
 
     app.delete('/sessions/:id/messages/:messageId', async (c) => {
@@ -141,14 +150,17 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
             return c.json({ error: 'Message requires text or attachments' }, 400)
         }
 
-        await engine.sendMessage(sessionId, {
+        try { await engine.sendMessage(sessionId, {
             text: parsed.data.text,
             localId: parsed.data.localId,
             attachments: parsed.data.attachments,
             sentFrom: 'webapp',
             scheduledAt: parsed.data.scheduledAt,
             deliveryMode: parsed.data.deliveryMode
-        })
+        }) } catch (error) {
+            if (error instanceof DesktopLeaseReleasingError) return c.json({ error: error.message, code: 'session_inactive' }, 409)
+            throw error
+        }
         return c.json({ ok: true })
     })
 

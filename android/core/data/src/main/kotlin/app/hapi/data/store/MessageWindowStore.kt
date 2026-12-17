@@ -1,7 +1,9 @@
 package app.hapi.data.store
 
+import app.hapi.data.api.ApiError
 import app.hapi.data.api.MessagesApi
 import app.hapi.data.api.MessagesQuery
+import app.hapi.protocol.chat.normalizeDecryptedMessage
 import app.hapi.protocol.window.MessagePosition
 import app.hapi.protocol.window.MessageStatus
 import app.hapi.protocol.window.MessageViewMode
@@ -10,6 +12,7 @@ import app.hapi.protocol.window.HISTORY_WINDOW_SIZE
 import app.hapi.protocol.window.MessageWindowState
 import app.hapi.protocol.window.OlderLoadOutcome
 import app.hapi.protocol.window.INITIAL_PAGE_SIZE
+import app.hapi.protocol.window.OLDER_LOAD_WINDOW_SIZE
 import app.hapi.protocol.window.PAGE_SIZE
 import app.hapi.protocol.window.WindowMessage
 import app.hapi.protocol.window.asWindowMessage
@@ -17,6 +20,7 @@ import app.hapi.protocol.window.buildOptimisticMessage
 import app.hapi.protocol.wire.AttachmentMetadata
 import app.hapi.protocol.wire.MessagesResponse
 import app.hapi.protocol.wire.SyncEvent
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -26,6 +30,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -71,6 +76,7 @@ class MessageWindowStore(
     private val historyRetentionLimit: Int = HISTORY_WINDOW_SIZE,
 ) {
     private val stateMutex = Mutex()
+    private val snapshotMutex = Mutex()
     private val _state = MutableStateFlow((initialState ?: MessageWindowLogic.createState(sessionId))
         .copy(historyRetentionLimit = historyRetentionLimit))
 
@@ -136,13 +142,10 @@ class MessageWindowStore(
             val current = running
             when {
                 current == null -> SyncDecision.Await(startTailSyncLocked())
-                _state.value.preferLatestOnActivation ->
-                    if (current.prefersLatest) {
-                        SyncDecision.Await(current.job)
-                    } else {
-                        trailingRequested = false
-                        SyncDecision.Await(startTailSyncLocked())
-                    }
+                _state.value.preferLatestOnActivation && !current.prefersLatest -> {
+                    trailingRequested = false
+                    SyncDecision.Await(startTailSyncLocked())
+                }
                 !ensureAfterCurrent -> SyncDecision.Await(current.job)
                 else -> {
                     trailingRequested = true
@@ -194,10 +197,27 @@ class MessageWindowStore(
     private fun isCurrentTailSync(generation: Long): Boolean =
         _state.value.syncGeneration == generation
 
+    // A healthy SSE stream need not reconnect again after a single failed
+    // REST request. Retry only safe reads and only the interrupted page.
+    private suspend fun <T> readForSync(generation: Long, read: suspend () -> T): T {
+        var attempt = 0
+        while (true) {
+            try {
+                return read()
+            } catch (error: Exception) {
+                val transient = error is IOException ||
+                    (error is ApiError && error.status in TRANSIENT_HTTP_CODES)
+                if (!transient || attempt == 2 || !isCurrentTailSync(generation)) throw error
+                delay(if (attempt++ == 0) 500L else 1_500L)
+                if (!isCurrentTailSync(generation)) throw error
+            }
+        }
+    }
+
     private suspend fun runTailSync(allowingHistoryReset: Boolean) {
-        val generation = update { MessageWindowLogic.beginTailSync(it) }.syncGeneration
+        val initial = update { MessageWindowLogic.beginTailSync(it) }
+        val generation = initial.syncGeneration
         try {
-            val initial = _state.value
             val initialCursor = initial.newestPosition
             val preferLatestOnActivation = initial.preferLatestOnActivation
             val canIncrement = initialCursor != null
@@ -207,12 +227,14 @@ class MessageWindowStore(
 
             if (!canIncrement) {
                 val requestBaseline = baseline()
-                val latestPageSize = if (initial.requiresLatestReset || initialCursor != null) {
+                val latestPageSize = if (initial.requiresLatestReset || (initialCursor != null && !preferLatestOnActivation)) {
                     PAGE_SIZE
                 } else {
                     INITIAL_PAGE_SIZE
                 }
-                val response = api.getMessages(sessionId, MessagesQuery.Latest(limit = latestPageSize))
+                val response = readForSync(generation) {
+                    api.getMessages(sessionId, MessagesQuery.Latest(limit = latestPageSize))
+                }
                 if (!isCurrentTailSync(generation)) return
                 update { previous ->
                     if (previous.syncGeneration != generation) return@update previous
@@ -240,17 +262,15 @@ class MessageWindowStore(
             var until: MessagePosition? = null
             while (true) {
                 val requestBaseline = baseline()
-                val response = api.getMessages(
-                    sessionId,
-                    MessagesQuery.After(
-                        afterAt = after.at,
-                        afterSeq = after.seq,
-                        untilAt = until?.at,
-                        untilSeq = until?.seq,
-                        epoch = initial.epoch!!,
-                        limit = PAGE_SIZE,
-                    ),
+                val query = MessagesQuery.After(
+                    afterAt = after.at,
+                    afterSeq = after.seq,
+                    untilAt = until?.at,
+                    untilSeq = until?.seq,
+                    epoch = initial.epoch!!,
+                    limit = PAGE_SIZE,
                 )
+                val response = readForSync(generation) { api.getMessages(sessionId, query) }
                 if (!isCurrentTailSync(generation)) return
 
                 if (response.page.reset || response.page.direction == "latest") {
@@ -270,6 +290,9 @@ class MessageWindowStore(
                 val nextAfter = MessageWindowLogic.pagePosition(response.page.nextAfterAt, response.page.nextAfterSeq)
                 val snapshotHead =
                     MessageWindowLogic.pagePosition(response.page.snapshotHeadAt, response.page.snapshotHeadSeq)
+                if (response.page.hasMore && (nextAfter == null || nextAfter <= after)) {
+                    throw IllegalStateException("Message tail cursor did not advance")
+                }
                 if (until == null) {
                     until = snapshotHead
                 }
@@ -287,9 +310,6 @@ class MessageWindowStore(
                     || nextAfter == null
                 ) {
                     break
-                }
-                if (nextAfter <= after) {
-                    throw IllegalStateException("Message tail cursor did not advance")
                 }
                 after = nextAfter
             }
@@ -331,32 +351,44 @@ class MessageWindowStore(
         when (precheck) {
             is MessageWindowLogic.OlderPrecheck.Stop -> return OlderLoadOutcome.Stopped(precheck.reason)
             is MessageWindowLogic.OlderPrecheck.Proceed -> {
-                val before = precheck.before
+                var before = precheck.before
                 val generation = initial.olderGeneration + 1
                 return try {
-                    val response = api.getMessages(
-                        sessionId,
-                        MessagesQuery.Before(beforeAt = before.at, beforeSeq = before.seq, limit = PAGE_SIZE),
-                    )
-                    currentCoroutineContext().ensureActive()
-                    if (_state.value.olderGeneration != generation) {
-                        return OlderLoadOutcome.Stopped(OlderLoadOutcome.StopReason.Invalidated)
-                    }
-
-                    if (initial.epoch != null && response.page.epoch != initial.epoch) {
-                        update { MessageWindowLogic.applyOlderEpochMismatch(it, generation) }
-                        syncTail(ensureAfterCurrent = true)
-                        return OlderLoadOutcome.Stopped(OlderLoadOutcome.StopReason.EpochReset)
-                    }
-
-                    if (response.page.hasMore) {
-                        val at = response.page.nextBeforeAt
-                        val seq = response.page.nextBeforeSeq
-                        if (at == null || seq == null || MessagePosition(at, seq) >= before) {
+                    // Child traces and sidechain rows don't add a timeline
+                    // anchor. Traverse them in one bounded window, publishing
+                    // only once. The UI can still cancel between requests.
+                    var buffered = MessageWindowLogic.createState(sessionId)
+                    var response: MessagesResponse
+                    var pages = 0
+                    while (true) {
+                        response = api.getMessages(sessionId, MessagesQuery.Before(before.at, before.seq, PAGE_SIZE))
+                        currentCoroutineContext().ensureActive()
+                        val current = _state.value
+                        if (current.olderGeneration != generation) {
+                            return OlderLoadOutcome.Stopped(OlderLoadOutcome.StopReason.Invalidated)
+                        }
+                        if (initial.epoch != null && response.page.epoch != initial.epoch) {
+                            update { MessageWindowLogic.applyOlderEpochMismatch(it, generation) }
+                            syncTail(ensureAfterCurrent = true)
+                            return OlderLoadOutcome.Stopped(OlderLoadOutcome.StopReason.EpochReset)
+                        }
+                        val next = MessageWindowLogic.pagePosition(response.page.nextBeforeAt, response.page.nextBeforeSeq)
+                        if (response.page.hasMore && (next == null || next >= before)) {
                             update { MessageWindowLogic.failOlderLoad(it, generation,
                                 "Message history cursor did not advance") }
                             return OlderLoadOutcome.Stopped(OlderLoadOutcome.StopReason.CursorDidNotAdvance)
                         }
+                        val rows = response.windowMessages()
+                        buffered = MessageWindowLogic.mergeIntoWindow(
+                            buffered, rows, MessageWindowLogic.TrimMode.Prepend, OLDER_LOAD_WINDOW_SIZE,
+                        )
+                        if (!response.page.hasMore || next == null || ++pages >= MAX_PAGES_PER_LOAD) break
+                        val onlyChildActivity = rows.isNotEmpty() && rows.all { row ->
+                            MessageWindowLogic.isCodexAgentRunMessage(row) ||
+                                normalizeDecryptedMessage(row.wire)?.isSidechain == true
+                        }
+                        if (!onlyChildActivity) break
+                        before = next
                     }
 
                     var historyVersion = 0L
@@ -364,7 +396,7 @@ class MessageWindowStore(
                     var applyRejected = false
                     update { previous ->
                         if (previous.olderGeneration != generation) return@update previous
-                        val incoming = response.windowMessages()
+                        val incoming = buffered.messages
                         addedRenderableCount = MessageWindowLogic.countNewRenderableMessages(previous, incoming)
                         val nextHistoryVersion = previous.historyVersion + 1
                         if (onBeforeApply != null && !onBeforeApply(nextHistoryVersion)) {
@@ -414,9 +446,29 @@ class MessageWindowStore(
     // ----------------------------------------------------------- SSE ingest --
 
     /**
+     * Entered from the ordered event queue. A sync that predates the gap
+     * cannot prove continuity, and live messages must not move its cursor.
+     * Start the catch-up now, without blocking delivery on network IO.
+     */
+    internal suspend fun recoverAfterGap() {
+        update { previous ->
+            previous.copy(syncGeneration = previous.syncGeneration + 1, isSyncingTail = true)
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                reconcileQueuedState()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // Keep unresolved rows until the next server verdict.
+            }
+        }
+    }
+
+    /**
      * Route one message-stream SSE event into this window (the
-     * `SyncTargets.onMessageEvent` hook). `messages-invalidated` clears the
-     * window and starts a fresh tail sync; `scheduled-matured` re-syncs so
+     * `SyncTargets.onMessageEvent` hook). `messages-invalidated` invalidates
+     * cursors and starts a fresh tail sync; `scheduled-matured` re-syncs so
      * the released row (and its consumption) lands even if the
      * `message-received` frame was missed.
      */
@@ -426,10 +478,26 @@ class MessageWindowStore(
             is SyncEvent.MessagesConsumed -> markConsumed(event.localIds, event.invokedAt)
             is SyncEvent.MessagesIndeterminate -> markIndeterminate(event.localIds)
             is SyncEvent.MessagesRequeued -> markRequeued(event.localIds)
-            is SyncEvent.MessageCancelled -> removeMessage(event.messageId)
+            is SyncEvent.MessageCancelled -> {
+                update { previous ->
+                    val removed = MessageWindowLogic.removeByLocalIdOrId(previous, event.messageId)
+                    event.localId?.let { MessageWindowLogic.removeByLocalIdOrId(removed, it) } ?: removed
+                }
+                persist()
+            }
             is SyncEvent.MessagesInvalidated -> {
-                clear()
-                scope.launch { syncTail() }
+                // Invalidate in-flight pages now, not the visible transcript.
+                // Never drop a pending send if the replacement GET fails.
+                update { previous ->
+                    previous.copy(
+                        epoch = null, oldestPosition = null, newestPosition = null, hasMore = false,
+                        requiresLatestReset = true, preferLatestOnActivation = false,
+                        syncGeneration = previous.syncGeneration + 1,
+                        olderGeneration = previous.olderGeneration + 1,
+                        isLoadingMore = false, isSyncingTail = true, warning = null,
+                    )
+                }
+                scope.launch(start = CoroutineStart.UNDISPATCHED) { syncTail(ensureAfterCurrent = true) }
             }
             is SyncEvent.ScheduledMatured -> scope.launch { syncTail(ensureAfterCurrent = true) }
             else -> Unit
@@ -533,13 +601,14 @@ class MessageWindowStore(
      */
     suspend fun reconcileQueuedState() {
         syncTail(ensureAfterCurrent = true)
-        val candidateLocalIds = queuedReconcileCandidateLocalIds()
+        val before = _state.value
+        val candidateLocalIds = MessageWindowLogic.queuedReconcileCandidateLocalIds(before)
         if (candidateLocalIds.isEmpty()) return
         val queuedLocalIds = mutableListOf<String>()
         val indeterminateLocalIds = mutableListOf<String>()
         val invokedLocalMessages = mutableListOf<Pair<String, Long>>()
         candidateLocalIds.chunked(QUEUED_STATE_BATCH_SIZE).forEach { batch ->
-            val response = api.getQueuedState(sessionId, batch)
+            val response = readForSync(before.syncGeneration) { api.getQueuedState(sessionId, batch) }
             queuedLocalIds += response.queuedLocalIds
             indeterminateLocalIds += response.indeterminateLocalIds
             invokedLocalMessages += response.invokedLocalMessages.map { it.localId to it.invokedAt }
@@ -548,11 +617,25 @@ class MessageWindowStore(
         for ((localId, invokedAt) in invokedLocalMessages) {
             invokedByTimestamp.getOrPut(invokedAt) { mutableListOf() }.add(localId)
         }
-        for ((invokedAt, localIds) in invokedByTimestamp) {
-            markConsumed(localIds, invokedAt)
+        // The verdict is a snapshot. Never roll back a newer SSE transition
+        // or apply a deletion to a different row after resume/clear.
+        val baseline = before.messages.associateBy { it.id }
+        update { previous ->
+            if (previous.syncGeneration != before.syncGeneration) return@update previous
+            val unchanged = previous.messages.mapNotNullTo(HashSet()) { row ->
+                if (baseline[row.id] === row) row.localId else null
+            }
+            var next = previous
+            for ((invokedAt, localIds) in invokedByTimestamp) {
+                next = MessageWindowLogic.markConsumed(next, localIds.filter { it in unchanged }, invokedAt)
+            }
+            next = MessageWindowLogic.markRequeued(next, queuedLocalIds.filter { it in unchanged })
+            next = MessageWindowLogic.markIndeterminate(next, indeterminateLocalIds.filter { it in unchanged })
+            MessageWindowLogic.reconcileQueuedLocalIds(
+                next, candidateLocalIds.filter { it in unchanged }, queuedLocalIds + indeterminateLocalIds,
+            )
         }
-        markIndeterminate(indeterminateLocalIds)
-        reconcileQueuedLocalIds(candidateLocalIds, queuedLocalIds + indeterminateLocalIds)
+        persist()
     }
 
     // ------------------------------------------------------------ lifecycle --
@@ -591,13 +674,13 @@ class MessageWindowStore(
             running = null
             trailingRequested = false
         }
-        snapshots?.delete(sessionId)
         update { previous ->
             MessageWindowLogic.createState(sessionId).copy(
                 syncGeneration = previous.syncGeneration + 1,
                 olderGeneration = previous.olderGeneration + 1,
             )
         }
+        persist()
     }
 
     /**
@@ -636,15 +719,26 @@ class MessageWindowStore(
 
     private suspend fun persist() {
         val snapshotStore = snapshots ?: return
-        val state = _state.value
-        if (MessageWindowLogic.shouldPersist(state)) {
-            snapshotStore.save(sessionId, MessageWindowLogic.toPersisted(state))
-        } else {
-            snapshotStore.delete(sessionId)
+        // REST, SSE and optimistic sends share a temp file. Read the newest
+        // state *after* reserving the writer; never hold stateMutex during IO.
+        snapshotMutex.withLock {
+            val state = _state.value
+            try {
+                if (MessageWindowLogic.shouldPersist(state)) {
+                    snapshotStore.save(sessionId, MessageWindowLogic.toPersisted(state))
+                } else {
+                    snapshotStore.delete(sessionId)
+                }
+            } catch (_: IOException) {
+                // A cold-start cache failure must not abort a POST or turn
+                // an already-applied page into a failed/retried request.
+            }
         }
     }
 
     private companion object {
+        val TRANSIENT_HTTP_CODES = setOf(408, 500, 502, 503, 504)
+        const val MAX_PAGES_PER_LOAD = 8
         const val QUEUED_STATE_BATCH_SIZE = 1000
     }
 }

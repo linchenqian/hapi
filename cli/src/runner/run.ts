@@ -2091,6 +2091,10 @@ export function buildCliArgs(
     }
   }
   // agy headless reuses the existing hub row on reopen/resume via the generic
+  if (agent === 'codex' && options.codexDesktopLease) {
+    if (!options.resumeSessionId || !options.existingSessionId) throw new Error('Desktop handoff requires an existing Codex root');
+    args.push('--hapi-desktop-lease', JSON.stringify(options.codexDesktopLease));
+  }
   // --existing-session-id flow (no PTY special case anymore).
   // Message-level Fork current for Claude: must follow --resume.
   if (options.forkSession && agentCommand === 'claude') {

@@ -38,6 +38,9 @@ interface SyncTargets {
      */
     fun requestFullResync(scope: SseSubscriptionKey)
 
+    /** The SSE cursor resumed; a prior REST catch-up may still need to finish. */
+    fun onResumeOk(scope: SseSubscriptionKey) {}
+
     /**
      * Every `connection-changed {status: connected}` handshake, with the
      * hub-minted [subscriptionId] (changes on every reconnect) —
@@ -63,6 +66,8 @@ class SyncEventRouter(private val targets: SyncTargets) {
                 targets.onHandshake(scope, event.subscriptionId)
                 if (event.resume == EngineEvent.Resume.Gap) {
                     targets.requestFullResync(scope)
+                } else {
+                    targets.onResumeOk(scope)
                 }
             }
             is EngineEvent.Sync -> routeSync(scope, event.event)

@@ -75,6 +75,30 @@ function reasoningTextOf(message: { content: unknown }): string {
 }
 
 describe('cli session handlers', () => {
+    it('limits late uncertainty and recovery events to pending rows that actually transitioned', () => {
+        const store = new Store(':memory:')
+        const session = store.sessions.getOrCreateSession('late-delivery-batch', {}, null, 'default')
+        const socket = new FakeSocket()
+        const events: SyncEvent[] = []
+        registerSessionHandlers(socket as unknown as CliSocketWithData, {
+            store, resolveSessionAccess: () => ({ ok: true, value: session }), emitAccessError() {},
+            onWebappEvent: event => events.push(event)
+        })
+        for (const id of ['done', 'pending']) store.messages.addMessage(session.id, { role: 'user' }, id)
+        store.messages.markMessagesInvoked(session.id, ['done'], 123)
+        const data = { sid: session.id, localIds: ['done', 'missing', 'pending', 'pending'] }
+        socket.trigger('messages-indeterminate', data)
+        socket.trigger('messages-indeterminate', data)
+        const ack = mock()
+        socket.trigger('messages-steer-state', { ...data, state: 'queued' }, ack)
+        expect(ack).toHaveBeenCalledWith({ ok: true })
+        expect(events).toEqual([
+            { type: 'messages-indeterminate', sessionId: session.id, localIds: ['pending'] },
+            { type: 'messages-requeued', sessionId: session.id, localIds: ['pending'] }
+        ])
+        store.close()
+    })
+
     it.each([undefined, 'terminated', 'error'] as const)('preserves shared Codex pending input on execution exit (%s)', reason => {
         const store = new Store(':memory:')
         const session = store.sessions.getOrCreateSession('shared-end', { flavor: 'codex', capabilities: { concurrentClients: true } }, null, 'default')
@@ -460,7 +484,7 @@ describe('cli session handlers', () => {
         expect(uuids).toEqual(['msg-1', 'msg-2'])
     })
 
-    it.each(['supersededBySessionId', 'opencodeClearOperation', 'titleSuggestionAutoAttemptedAt', 'titleSuggestionTurn'] as const)(
+    it.each(['codexDesktop', 'supersededBySessionId', 'opencodeClearOperation', 'titleSuggestionAutoAttemptedAt', 'titleSuggestionTurn'] as const)(
         'ignores a forged hub-owned %s addition from CLI metadata',
         (field) => {
             const store = new Store(':memory:')

@@ -413,6 +413,7 @@ export function ImagePreview(props: {
                         </div>
                     </div>
                     <div
+                        data-image-preview-backdrop=""
                         className="relative min-h-0 flex-1 cursor-grab touch-none overflow-hidden active:cursor-grabbing"
                         onWheel={handleWheel}
                         onPointerDown={handlePointerDown}

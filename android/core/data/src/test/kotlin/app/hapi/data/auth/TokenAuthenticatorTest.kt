@@ -240,6 +240,16 @@ class TokenAuthenticatorTest {
     // ------------------------------------------------------- proactive refresh --
 
     @Test
+    fun `a truncated auth body is transient and the next exchange succeeds`() {
+        val hub = startSession(jwt = null)
+        server.enqueue(authOk(jwt2).setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+        server.enqueue(authOk(jwt2))
+        assertNull(runBlocking { hub.ensureFreshToken() })
+        assertTrue(events.events.isEmpty())
+        assertEquals(jwt2, runBlocking { hub.ensureFreshToken() })
+    }
+
+    @Test
     fun `ensureFreshToken keeps a token with plenty of lifetime`() {
         val nowMs = 1_000_000_000_000L
         val freshJwt = fakeJwt(expSeconds = (nowMs / 1000) + 4 * 3600)

@@ -56,6 +56,7 @@ import { transferComposerDraftThenNavigate } from '@/lib/composer-draft-transfer
 import { getDraftAttachments } from '@/lib/composer-attachment-drafts'
 import { refreshSessionDetailPreservingActive } from '@/lib/session-detail-optimistic'
 import { inactiveSessionCanResume, resolveCursorReopenGate } from '@/lib/sessionResume'
+import { resumeDesktopSession } from '@/lib/resumeDesktopSession'
 import { isOnSessionPage, resolveVoiceSession } from '@/lib/dictationSend'
 import { initializeSessionLastSeen } from '@/lib/sessionLastSeen'
 import { useSelectedSessionSeen } from '@/hooks/useSelectedSessionSeen'
@@ -567,7 +568,8 @@ function SessionPage() {
             )
         }
         try {
-            const target = api.resumeSession(currentSessionId, { permissionMode: session.permissionMode ?? undefined })
+            const target = resumeDesktopSession(api, currentSessionId, session.permissionMode ?? undefined,
+                () => window.confirm(t('resume.desktopTakeover.confirm')))
             resolvedSessionRef.current = { source: currentSessionId, target }
             return { sessionId: await target, resumed: true }
         } catch (error) {

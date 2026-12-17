@@ -9,6 +9,7 @@ import { CodexCollaborationModeSchema } from '@hapi/protocol/schemas'
 import type { ReasoningEffort } from '@/codex/appServerTypes'
 import { parseReasoningEffortValue } from '@/codex/utils/reasoningEffort'
 import { resolveSharedCodex } from '@/codex/shared/launch'
+import { CodexDesktopLeaseSchema, type CodexDesktopLease } from '@hapi/protocol/codexDesktopLease'
 
 // Mirror the web /service-tier endpoint's enum so the internal resume spawn
 // path can never seed/persist an unsupported tier string.
@@ -44,6 +45,7 @@ export const codexCommand: CommandDefinition = {
                 resumeAll?: boolean
                 existingSessionId?: string
                 reservedSessionId?: string
+                codexDesktopLease?: CodexDesktopLease
                 model?: string
                 modelReasoningEffort?: ReasoningEffort
                 serviceTier?: string
@@ -76,6 +78,8 @@ export const codexCommand: CommandDefinition = {
                     throw new Error(`Use native codex ${arg} outside HAPI, or /${arg} in an attached terminal`)
                 } else if (arg === '--started-by') {
                     options.startedBy = commandArgs[++i] as 'runner' | 'terminal'
+                } else if (arg === '--hapi-desktop-lease') {
+                    options.codexDesktopLease = CodexDesktopLeaseSchema.parse(JSON.parse(commandArgs[++i]))
                 } else if (arg === '--hapi-session-id') {
                     const sessionId = commandArgs[++i]
                     if (!sessionId) {

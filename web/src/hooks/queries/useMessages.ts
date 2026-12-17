@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react'
 import type { ApiClient } from '@/api/client'
 import type { DecryptedMessage } from '@/types/api'
 import {
@@ -22,6 +22,8 @@ export const EMPTY_STATE: MessageWindowState = {
     newestSeq: null,
     epoch: null,
     isSyncingTail: false,
+    retryableTailError: false,
+    syncGeneration: 0,
     isLoadingMore: false,
     warning: null,
     viewMode: 'tail',
@@ -65,6 +67,35 @@ export function useMessages(api: ApiClient | null, sessionId: string | null): {
             void syncTailMessages(api, sessionId)
         }
     }, [api, sessionId])
+
+    const retryCount = useRef(0)
+    useEffect(() => { retryCount.current = 0 }, [api, sessionId])
+    // SSE may resume successfully even though the REST catch-up failed.
+    // Retry only transient tail failures, never POSTs or older-page loads.
+    // Track syncGeneration to re-arm after a fast failure that starts
+    // and finishes within one throttled notification.
+    useEffect(() => {
+        if (!api || !sessionId || state.isSyncingTail || state.isLoadingMore) return
+        if (!state.retryableTailError) {
+            retryCount.current = 0
+            return
+        }
+        const retry = () => {
+            if (document.visibilityState === 'hidden') return
+            const current = getMessageWindowState(sessionId)
+            if (!current.retryableTailError || current.isSyncingTail || current.isLoadingMore) return
+            retryCount.current++
+            void syncTailMessages(api, sessionId)
+        }
+        const timer = setTimeout(retry, Math.min(30_000, 2_000 * 2 ** retryCount.current))
+        window.addEventListener('online', retry)
+        document.addEventListener('visibilitychange', retry)
+        return () => {
+            clearTimeout(timer)
+            window.removeEventListener('online', retry)
+            document.removeEventListener('visibilitychange', retry)
+        }
+    }, [api, sessionId, state.isSyncingTail, state.isLoadingMore, state.retryableTailError, state.syncGeneration])
 
     const loadMore = useCallback(async (onBeforeApply?: (historyVersion: number) => boolean) => {
         if (!api || !sessionId) {

@@ -18,6 +18,33 @@ function userMessage(partial: Partial<DecryptedMessage> & { id: string }): Decry
 }
 
 describe('mergeMessages', () => {
+    it('does not suppress independent sends with nearby timestamps', () => {
+        const own = userMessage({ id: 'local', status: 'sent' })
+        const other = userMessage({ id: 'server', localId: 'other', invokedAt: 1_100 })
+        expect(mergeMessages([own], [other]).map(row => row.id)).toEqual(['local', 'server'])
+    })
+
+    it('uses a legacy echo without localId for one matching message only', () => {
+        const own = userMessage({ id: 'local', status: 'sent' })
+        const message = (text: string, id: string) => ({
+            role: 'user', content: { type: 'text', text, attachments: [{ id }] }
+        })
+        const first = { ...own, content: message('hello', 'file') }
+        const second = { ...first, id: 'again', localId: 'again' }
+        const echo = { ...first, id: 'stored', localId: null, status: undefined, invokedAt: 1_100 }
+        expect(mergeMessages([first], [{ ...echo, content: message('different', 'file') }])).toHaveLength(2)
+        expect(mergeMessages([first], [{ ...echo, content: message('hello', 'different') }])).toHaveLength(2)
+        const merged = mergeMessages([first, second], [echo])
+        expect(merged).toHaveLength(2)
+        expect(mergeMessages(merged, [echo])).toHaveLength(2)
+    })
+
+    it('does not mark a delayed server echo as failed after a lost POST response', () => {
+        const original = userMessage({ id: 'local', status: 'failed' })
+        const echo = userMessage({ id: 'stored', localId: 'local' })
+        expect(mergeMessages([original], [echo])[0]?.status).not.toBe('failed')
+    })
+
     it('preserves invokedAt when a stale snapshot omits the ack timestamp', () => {
         const invokedAt = 2_000
         const existing = [userMessage({ id: 'server-1', localId: 'local-1', invokedAt })]

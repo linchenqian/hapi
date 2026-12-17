@@ -71,6 +71,8 @@ class HubGraph(
         transport = OkHttpSseTransport(),
         tokenProvider = SessionTokenProvider(session, credentialStore),
         scope = scope,
+        // Include time spent asleep when deciding whether to reopen a stale stream.
+        nowMs = android.os.SystemClock::elapsedRealtime,
     )
 
     private val networkMonitor = AndroidNetworkMonitor(context, sseEngine::networkChanged)

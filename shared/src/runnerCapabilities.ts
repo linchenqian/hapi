@@ -34,6 +34,9 @@ export const MACHINE_CAPABILITIES = {
     StopRunner: RPC_METHODS.StopRunner,
     /** Read-only file/Git/search RPCs available on the long-lived runner. */
     WorkspaceFileAccess: 'workspace-file-access',
+    CodexDesktopCatalog: 'codex-desktop-catalog',
+    CodexHistoryRead: RPC_METHODS.ReadCodexHistoryPage,
+    CodexDesktopHandoff: 'codex-desktop-handoff',
 } as const
 
 export type MachineCapability =
@@ -45,6 +48,9 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
     MACHINE_CAPABILITIES.CursorChatStoreStatus,
     MACHINE_CAPABILITIES.StopRunner,
     MACHINE_CAPABILITIES.WorkspaceFileAccess,
+    MACHINE_CAPABILITIES.CodexDesktopCatalog,
+    MACHINE_CAPABILITIES.CodexHistoryRead,
+    MACHINE_CAPABILITIES.CodexDesktopHandoff,
 ]
 
 /**

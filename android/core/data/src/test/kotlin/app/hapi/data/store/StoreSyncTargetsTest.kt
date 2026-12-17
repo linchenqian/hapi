@@ -5,6 +5,7 @@ import app.hapi.data.api.MessagesQuery
 import app.hapi.data.sse.EngineEvent
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.data.sse.SyncEventRouter
+import app.hapi.protocol.wire.DecryptedMessage
 import app.hapi.protocol.wire.Machine
 import app.hapi.protocol.wire.MessagesPage
 import app.hapi.protocol.wire.MessagesResponse
@@ -12,12 +13,15 @@ import app.hapi.protocol.wire.QueuedStateResponse
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SyncEvent
 import app.hapi.protocol.wire.SyncEvents
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
 class FakeSessionListStore : SessionListStore {
@@ -80,6 +84,7 @@ class FakeMachineListStore : MachineListStore {
 }
 
 /** Routing rules of the M2b `SyncTargets` implementation, with fake stores. */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class StoreSyncTargetsTest {
 
     private val global = SseSubscriptionKey.Global
@@ -185,6 +190,76 @@ class StoreSyncTargetsTest {
         }
         val windows = MessageWindowStores(api = api, scope = scope)
         return windows to windows.open("s1")
+    }
+
+    @Test
+    fun `a replay gap catches up before newer live rows even when the session list is blocked`() = runTest {
+        val listGate = CompletableDeferred<Unit>()
+        val sessions = object : SessionListStore by FakeSessionListStore() {
+            override suspend fun fullResync() = listGate.await()
+        }
+        val api = ScriptedMessagesApi()
+        val windows = MessageWindowStores(api, backgroundScope)
+        val store = windows.open("s1")
+        fun page(seq: Long, direction: String) = MessagesResponse(
+            listOf(DecryptedMessage(id = "m$seq", createdAt = seq, seq = seq)),
+            MessagesPage(direction = direction, limit = 20, epoch = 1, reset = false, hasMore = false,
+                snapshotHeadAt = seq, snapshotHeadSeq = seq, nextAfterAt = seq, nextAfterSeq = seq),
+        )
+        api.begin(listOf(page(1, "latest")))
+        store.syncTail()
+        api.begin(listOf(page(2, "after")))
+        val router = SyncEventRouter(StoreSyncTargets(sessions, FakeMachineListStore(), backgroundScope, windows))
+        router.route(sessionScope, EngineEvent.Handshake("sub", EngineEvent.Resume.Gap))
+        router.route(sessionScope, sync(
+            """{"type":"message-received","sessionId":"s1","message":{"id":"m3","seq":3,"createdAt":3}}""",
+        ))
+        runCurrent()
+        assertEquals(listOf("m1", "m2", "m3"), store.state.value.messages.map { it.id })
+        assertEquals("1", api.requests.single()["afterSeq"].toString())
+        listGate.complete(Unit)
+    }
+
+    @Test
+    fun `ok replay retries a previously interrupted catch up once but skips a healthy window`() = runTest {
+        var offline = true
+        var attempts = 0
+        val api = object : MessagesApi by ScriptedMessagesApi() {
+            override suspend fun getMessages(sessionId: String, query: MessagesQuery): MessagesResponse {
+                attempts++
+                if (offline) throw IOException("disconnected")
+                return MessagesResponse(
+                    listOf(DecryptedMessage(id = "missed", createdAt = 1, seq = 1)),
+                    MessagesPage(direction = "latest", limit = 20, epoch = 1, reset = false, hasMore = false),
+                )
+            }
+        }
+        val windows = MessageWindowStores(api, backgroundScope)
+        val store = windows.open("s1")
+        val router = SyncEventRouter(StoreSyncTargets(FakeSessionListStore(), FakeMachineListStore(), backgroundScope, windows))
+        store.syncTail()
+        assertEquals(3, attempts)
+        offline = false
+        repeat(2) {
+            router.route(sessionScope, EngineEvent.Handshake("sub-$it", EngineEvent.Resume.Ok))
+            runCurrent()
+            assertEquals(listOf("missed"), store.state.value.messages.map { it.id })
+            assertEquals(4, attempts)
+        }
+    }
+
+    @Test
+    fun `cancel reaches optimistic rows before the server echo on either pipe`() = runTest {
+        val (windows, store) = openWindow(backgroundScope)
+        val router = SyncEventRouter(StoreSyncTargets(FakeSessionListStore(), FakeMachineListStore(), backgroundScope, windows))
+        for (pipe in listOf(global, sessionScope)) {
+            store.appendOptimistic("draft", "pending")
+            router.route(pipe, sync(
+                """{"type":"message-cancelled","sessionId":"s1","messageId":"server","localId":"draft"}""",
+            ))
+            runCurrent()
+            assertEquals(emptyList(), store.state.value.messages)
+        }
     }
 
     @Test

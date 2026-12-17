@@ -18,6 +18,7 @@ export class SharedCodexQueue {
     private entries: Record<string, Entry> = {};
     private operations: Promise<unknown> = Promise.resolve();
     private writes = Promise.resolve();
+    private readonly recovered = new Set<string>();
     constructor(private readonly client: Pick<CodexAppServerClient, 'request'>, readonly threadId: string,
         private readonly file: string, private readonly consumed: (ids: string[], steered?: boolean) => void,
         private readonly uncertain: (ids: string[]) => void,
@@ -44,6 +45,7 @@ export class SharedCodexQueue {
     }
     owns(id: string): boolean { return id in this.entries; }
     state(id: string): Entry['state'] | undefined { return this.entries[id]?.state; }
+    hasUnsettled(): boolean { return Object.values(this.entries).some(entry => ['unknown', 'queued', 'released'].includes(entry.state)); }
     /** Slash commands can mutate native state too. Crash/redelivery must not
      * repeat /new, /compact, or a settings change whose outcome was lost. */
     command(id: string, work: () => Promise<string | null>): Promise<string | null> {
@@ -65,6 +67,11 @@ export class SharedCodexQueue {
     async committed(id: string): Promise<void> {
         // History may prove acceptance after execution replacement, before hub
         // redelivery. Remember it even when this generation did not enqueue it.
+        if (this.entries[id]?.state === 'consumed') {
+            // A reconnect still needs the Hub ACK, not another full ledger rewrite.
+            await this.writes.catch(() => this.save());
+            this.consumed([id]); return;
+        }
         const entry = this.entries[id] ??= { state: 'consumed', input: [] };
         entry.state = 'consumed';
         await this.save(); this.consumed([id]);
@@ -80,13 +87,26 @@ export class SharedCodexQueue {
         } while (cursor);
         return items;
     }
-    reconcile(): Promise<string[]> { return this.serial(() => this.reconcileNow()); }
+    reconcile(): Promise<string[]> {
+        return this.serial(async () => {
+            const dequeued = await this.reconcileNow();
+            // A positive native snapshot resolves a transient disappearance.
+            // Publish after saving, never mid-cancel/steer or as another add.
+            const queued = [...this.recovered].filter(id => this.state(id) === 'queued');
+            this.recovered.clear();
+            if (queued.length && this.requeued && !await this.requeued(queued)) {
+                for (const id of queued) this.recovered.add(id);
+            }
+            return dequeued;
+        });
+    }
     private async reconcileNow(): Promise<string[]> {
         const present = new Set<string>();
         for (const item of await this.list()) {
             const id = item.clientUserMessageId; present.add(id);
             const entry = this.entries[id] ??= { input: item.input, state: 'queued' };
             if (entry.state !== 'consumed' && entry.state !== 'canceled') {
+                if (entry.state === 'unknown') this.recovered.add(id);
                 const changed = entry.nativeId !== item.id || JSON.stringify(entry.input) !== JSON.stringify(item.input);
                 entry.nativeId = item.id; entry.input = item.input; entry.state = 'queued';
                 if (changed) this.mirror?.(id, item.input);
@@ -188,9 +208,13 @@ export class SharedCodexQueue {
                 }
             } catch (error) {
                 if (entry.state !== 'consumed') {
-                    entry.state = isIndeterminateError(error) || error instanceof z.ZodError ? 'unknown' : 'rejected';
-                    await this.save();
-                    if (entry.state === 'unknown') this.uncertain([id]);
+                    // A ledger write can fail after native queue/add succeeded.
+                    // The persisted pre-dispatch record is already unknown;
+                    // do not authorize a second add or suppress its warning.
+                    entry.state = entry.state === 'queued' || isIndeterminateError(error) || error instanceof z.ZodError
+                        ? 'unknown' : 'rejected';
+                    try { await this.save(); }
+                    finally { if (this.state(id) === 'unknown') this.uncertain([id]); }
                 }
                 throw error;
             }
@@ -231,12 +255,14 @@ export class SharedCodexQueue {
                 if (this.state(id) === 'consumed') return { steered: false, error: 'Message already consumed' };
                 if (!entry.nativeId || entry.state !== 'queued') return { steered: false, indeterminate: true };
                 entry.state = 'unknown'; await this.save();
+                let deleted = false;
                 try {
-                    const response = z.object({ deleted: z.boolean() }).parse(await this.client.request('thread/queue/delete', {
+                    deleted = z.object({ deleted: z.boolean() }).parse(await this.client.request('thread/queue/delete', {
                         threadId: this.threadId, queuedSubmissionId: entry.nativeId
-                    }));
-                    if (!response.deleted) { this.uncertain([id]); return { steered: false, indeterminate: true }; }
-                } catch { this.uncertain([id]); return { steered: false, indeterminate: true }; }
+                    })).deleted;
+                } catch { /* Never infer deletion from a lost ACK. */ }
+                if (this.state(id) === 'consumed') return { steered: false, error: 'Message already consumed' };
+                if (!deleted) { this.uncertain([id]); return { steered: false, indeterminate: true }; }
             } else if (freshInput) {
                 entry = { input: freshInput, state: 'unknown' }; this.entries[id] = entry; await this.save();
             } else return { steered: false, error: 'Message not queued' };

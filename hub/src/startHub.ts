@@ -8,7 +8,7 @@ import { startWebServer } from './web/server'
 import { getOrCreateJwtSecret } from './config/jwtSecret'
 import { getOrCreateOwnerId } from './config/ownerId'
 import { createSocketServer } from './socket/server'
-import { SSEManager } from './sse/sseManager'
+import { SSEManager, SSE_HEARTBEAT_MS } from './sse/sseManager'
 import { getOrCreateVapidKeys } from './config/vapidKeys'
 import { PushService } from './push/pushService'
 import { PushNotificationChannel } from './push/pushNotificationChannel'
@@ -184,7 +184,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     const pushService = new PushService(vapidKeys, vapidSubject, store)
 
     visibilityTracker = new VisibilityTracker()
-    sseManager = new SSEManager(30_000, visibilityTracker)
+    sseManager = new SSEManager(SSE_HEARTBEAT_MS, visibilityTracker)
 
     const socketServer = createSocketServer({
         store,

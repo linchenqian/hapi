@@ -24,10 +24,12 @@ function getReasonLabel(reason: string, t: (key: string) => string): string {
 
 export function ReconnectingBanner({
     isReconnecting,
-    reason
+    reason,
+    onRetry
 }: {
     isReconnecting: boolean
     reason?: string | null
+    onRetry?: () => void
 }) {
     const { t } = useTranslation()
     const reasonLabel = reason ? getReasonLabel(reason, t) : null
@@ -37,10 +39,14 @@ export function ReconnectingBanner({
     }
 
     return (
-        <div className="fixed top-0 left-0 right-0 bg-amber-500 text-white text-center pb-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] text-sm font-medium z-50 flex items-center justify-center gap-2">
-            <span className="animate-spin h-4 w-4 border-2 border-white border-t-transparent rounded-full" />
-            {t('reconnecting.message')}
-            {reasonLabel ? <span className="opacity-90">({reasonLabel})</span> : null}
+        <div className="fixed top-0 left-0 right-0 bg-[var(--app-banner-bg)] text-[var(--app-banner-text)] pb-1 pt-[calc(env(safe-area-inset-top)+0.25rem)] text-xs font-medium z-50 flex items-center justify-center gap-2 border-b border-[var(--app-divider)]">
+            <span aria-hidden="true" className="motion-safe:animate-spin h-3 w-3 border-2 border-current border-t-transparent rounded-full" />
+            <span role="status" title={reasonLabel ?? undefined}>{t('reconnecting.message')}</span>
+            {onRetry ? (
+                <button type="button" className="px-2 py-1.5 underline underline-offset-2" onClick={onRetry}>
+                    {t('button.retry')}
+                </button>
+            ) : null}
         </div>
     )
 }

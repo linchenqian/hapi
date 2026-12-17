@@ -70,6 +70,47 @@ describe('useSendMessage', () => {
         })
     })
 
+    it.each([
+        { id: 'stored', invokedAt: null },
+        { id: 'local-id-1', invokedAt: 1_000 }
+    ])('respects a server confirmation when the POST response is lost: %o', async (row) => {
+        const onSuccess = vi.fn()
+        const onError = vi.fn()
+        const { getMessageWindowState, removeOptimisticMessage, updateMessageStatus } = await import('@/lib/message-window-store')
+        const api = createMockApi(async () => {
+            vi.mocked(getMessageWindowState).mockReturnValue({
+                messages: [{ ...row, localId: 'local-id-1' }]
+            } as ReturnType<typeof getMessageWindowState>)
+            throw new TypeError('Response lost')
+        })
+        const { result } = renderHook(() => useSendMessage(api, 'session-A', { onSuccess, onError }), {
+            wrapper: createWrapper(),
+        })
+        try {
+            await act(async () => { await result.current.sendMessage('accepted') })
+            await waitFor(() => expect(result.current.sendSettlement?.status).toBe('success'))
+            expect(onSuccess).toHaveBeenCalledWith('session-A')
+            expect(onError).not.toHaveBeenCalled()
+            expect(removeOptimisticMessage).not.toHaveBeenCalled()
+            expect(updateMessageStatus).not.toHaveBeenCalledWith('session-A', 'local-id-1', 'failed')
+        } finally {
+            vi.mocked(getMessageWindowState).mockReturnValue({ messages: [] } as unknown as ReturnType<typeof getMessageWindowState>)
+        }
+    })
+
+    it('blocks a second send in the same tick before React publishes pending state', async () => {
+        const request = deferred<void>()
+        const api = createMockApi(() => request.promise)
+        const { result } = renderHook(() => useSendMessage(api, 'session-A'), { wrapper: createWrapper() })
+        await act(async () => {
+            const first = result.current.sendMessage('once')
+            const duplicate = result.current.sendMessage('once')
+            await expect(duplicate).resolves.toBe(false)
+            request.resolve()
+            await first
+        })
+    })
+
     it('keeps a thinking-session send in flight until the POST confirms it is queued', async () => {
         const request = deferred<void>()
         const api = createMockApi(() => request.promise)
@@ -892,6 +933,23 @@ describe('useSendMessage', () => {
             scheduledAt,
             'queue',
         )
+    })
+
+    it('can explicitly retry a failed attachment-only message without changing its localId', async () => {
+        const { getMessageWindowState } = await import('@/lib/message-window-store')
+        const attachment = { id: 'image', filename: 'photo.png', mimeType: 'image/png', size: 42, path: 'photo.png' }
+        vi.mocked(getMessageWindowState).mockReturnValueOnce({
+            messages: [{
+                id: 'photo', localId: 'photo', seq: null, createdAt: 1000, invokedAt: null,
+                content: { role: 'user', content: { type: 'text', text: '', attachments: [attachment] } },
+                status: 'failed', originalText: ''
+            }]
+        } as ReturnType<typeof getMessageWindowState>)
+        const send = vi.fn(async () => {})
+        const api = createMockApi(send)
+        const { result } = renderHook(() => useSendMessage(api, 'session-A'), { wrapper: createWrapper() })
+        await act(async () => { expect(result.current.retryMessage('photo')).toBe(true) })
+        expect(send).toHaveBeenCalledWith('session-A', '', 'photo', [attachment], null, 'queue')
     })
 
     it('downgrades a failed steer to queue when retrying the message', async () => {

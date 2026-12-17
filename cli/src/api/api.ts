@@ -130,6 +130,12 @@ export class ApiClient {
         }
     }
 
+    async desktopIdleRelease(sessionId: string, proof: { id: string; pid: number; marker: string; cancel?: boolean }): Promise<boolean> {
+        const response = await axios.post(`${configuration.apiUrl}/cli/sessions/${encodeURIComponent(sessionId)}/desktop-idle-release`, proof,
+            { headers: this.authHeaders(), timeout: 5_000 })
+        return response.data?.ok === true
+    }
+
     async getSession(sessionId: string): Promise<Session> {
         const response = await axios.get(
             `${configuration.apiUrl}/cli/sessions/${encodeURIComponent(sessionId)}`,

@@ -61,6 +61,42 @@ private fun TestScope.harness(
 ): Harness = Harness(this, supplyToken, random)
 
 class SseEngineTest {
+    @Test
+    fun `broken refresh response does not permanently kill the subscription`() = runTest {
+        var calls = 0
+        val h = harness(supplyToken = {
+            if (++calls == 1) throw java.io.IOException("truncated auth response")
+            "jwt"
+        })
+        val key = SseSubscriptionKey.Global
+        h.engine.subscribe(key)
+        runCurrent()
+        assertEquals(2, calls)
+        h.awaitOpen().handshake()
+        runCurrent()
+        assertEquals(ConnectionState.Phase.Connected, h.engine.connectionState(key).value.phase)
+    }
+
+    @Test
+    fun `handshake then immediate EOF cannot spin even with zero jitter`() = runTest {
+        val h = harness()
+        val key = SseSubscriptionKey.Session("s")
+        h.engine.subscribe(key)
+        repeat(3) {
+            val connection = h.awaitOpen()
+            connection.handshake()
+            connection.finish()
+        }
+        val recovered = h.awaitOpen()
+        assertEquals(3_000L, testScheduler.currentTime)
+        recovered.handshake()
+        runCurrent()
+        advanceTimeBy(31_000)
+        recovered.finish()
+        h.awaitOpen()
+        assertEquals(34_000L, testScheduler.currentTime)
+    }
+
 
     @Test
     fun `route changes reconnect once preserve cursor and defer while backgrounded`() = runTest {

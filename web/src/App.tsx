@@ -10,7 +10,7 @@ import { useAuthSource } from '@/hooks/useAuthSource'
 import { useServerUrl } from '@/hooks/useServerUrl'
 import { useSSE } from '@/hooks/useSSE'
 import { useSessions } from '@/hooks/queries/useSessions'
-import { useReconnectingState } from '@/hooks/useReconnectingState'
+import { useOnlineStatus } from '@/hooks/useOnlineStatus'
 import { useSyncingState } from '@/hooks/useSyncingState'
 import { usePushNotifications } from '@/hooks/usePushNotifications'
 import { useViewportHeight } from '@/hooks/useViewportHeight'
@@ -18,7 +18,7 @@ import { useVisibilityReporter } from '@/hooks/useVisibilityReporter'
 import { queryKeys } from '@/lib/query-keys'
 import { refreshAllAgyCatalogs } from '@/lib/agyCatalogAnnouncement'
 import { AppContextProvider } from '@/lib/app-context'
-import { clearMessageWindow, rewindMessageWindow, syncTailMessages } from '@/lib/message-window-store'
+import { resetServerMessages, rewindMessageWindow, syncTailMessages } from '@/lib/message-window-store'
 import { useAppGoBack } from '@/hooks/useAppGoBack'
 import { useTranslation } from '@/lib/use-translation'
 import { translateInputRequestTitle } from '@/lib/input-request-toast'
@@ -167,12 +167,7 @@ function AppInner() {
     const sessionMatch = matchRoute({ to: '/sessions/$sessionId' })
     const selectedSessionId = sessionMatch && sessionMatch.sessionId !== 'new' ? sessionMatch.sessionId : null
     const { isSyncing, startSync, endSync } = useSyncingState()
-    const {
-        isReconnecting: sseDisconnected,
-        reason: sseDisconnectReason,
-        reportConnect: reportSseConnect,
-        reportDisconnect: reportSseDisconnect
-    } = useReconnectingState()
+    const isOnline = useOnlineStatus()
     const syncTokenRef = useRef(0)
     const isFirstConnectRef = useRef(true)
     const baseUrlRef = useRef(baseUrl)
@@ -249,9 +244,6 @@ function AppInner() {
     }, [api, isPushSupported, pushPermission, requestPermission, subscribe, token])
 
     const handleSseConnect = useCallback((info: { resumed: boolean }) => {
-        // Clear disconnected state on successful connection
-        reportSseConnect()
-
         // The hub replayed every event missed during the gap, so the caches
         // are already consistent - the full refetch below would only re-download
         // what the replay just delivered. First connects and long gaps arrive
@@ -295,14 +287,7 @@ function AppInner() {
                     endSync()
                 }
             })
-    }, [api, queryClient, selectedSessionId, startSync, endSync, reportSseConnect])
-
-    const handleSseDisconnect = useCallback((reason: string) => {
-        // Only show reconnecting banner if we've already connected once
-        if (!isFirstConnectRef.current) {
-            reportSseDisconnect(reason)
-        }
-    }, [reportSseDisconnect])
+    }, [api, queryClient, selectedSessionId, startSync, endSync])
 
     const handleSseEvent = useCallback((event: SyncEvent) => {
         if (event.type !== 'messages-invalidated') {
@@ -314,7 +299,7 @@ function AppInner() {
         if (event.reason === 'rewind' && event.truncateFromLocalId) {
             rewindMessageWindow(event.sessionId, event.truncateFromLocalId)
         } else {
-            clearMessageWindow(event.sessionId)
+            resetServerMessages(event.sessionId)
         }
         void syncTailMessages(api, event.sessionId)
     }, [api, selectedSessionId])
@@ -397,21 +382,18 @@ function AppInner() {
         [selectedSessionId]
     )
     const sseEnabled = Boolean(api && token)
-    const showReconnectingBanner = sseDisconnected && !isSyncing
-
-    const { subscriptionId: globalSubscriptionId } = useSSE({
+    const globalStream = useSSE({
         enabled: sseEnabled,
         token: token ?? '',
         baseUrl,
         subscription: globalEventSubscription,
         scope: 'global',
         onConnect: handleSseConnect,
-        onDisconnect: handleSseDisconnect,
         onEvent: () => {},
         onToast: handleToast
     })
 
-    const { subscriptionId: sessionSubscriptionId } = useSSE({
+    const sessionStream = useSSE({
         enabled: sseEnabled && Boolean(sessionEventSubscription),
         token: token ?? '',
         baseUrl,
@@ -421,15 +403,19 @@ function AppInner() {
         onEvent: handleSseEvent
     })
 
+    const reconnecting = globalStream.isReconnecting || (Boolean(sessionEventSubscription) && sessionStream.isReconnecting)
+    const showReconnectingBanner = isOnline && reconnecting
+    const showSyncingBanner = isSyncing && !reconnecting
+
     useVisibilityReporter({
         api,
-        subscriptionId: globalSubscriptionId,
+        subscriptionId: globalStream.subscriptionId,
         enabled: sseEnabled
     })
 
     useVisibilityReporter({
         api,
-        subscriptionId: sessionSubscriptionId,
+        subscriptionId: sessionStream.subscriptionId,
         enabled: sseEnabled && Boolean(sessionEventSubscription)
     })
 
@@ -515,17 +501,21 @@ function AppInner() {
         <AppContextProvider value={{ api, token, baseUrl, titleSuggestionAvailable }}>
             <VoiceProvider>
                 <PwaUpdateBannerWithStatusOffset
-                    isSyncing={isSyncing}
+                    isSyncing={showSyncingBanner}
                     isReconnecting={showReconnectingBanner}
                 />
-                <SyncingBanner isSyncing={isSyncing} />
+                <SyncingBanner isSyncing={showSyncingBanner} />
                 <ReconnectingBanner
                     isReconnecting={showReconnectingBanner}
-                    reason={sseDisconnectReason}
+                    reason={sessionStream.reason ?? globalStream.reason}
+                    onRetry={() => {
+                        if (globalStream.isReconnecting) globalStream.reconnect()
+                        if (sessionEventSubscription && sessionStream.isReconnecting) sessionStream.reconnect()
+                    }}
                 />
                 <VoiceErrorBanner />
                 <OfflineBanner
-                    isHubConnected={globalSubscriptionId !== null}
+                    isHubConnected={globalStream.subscriptionId !== null && !reconnecting}
                     isReconnecting={showReconnectingBanner}
                 />
                 <RunnerVersionSkewBanner />

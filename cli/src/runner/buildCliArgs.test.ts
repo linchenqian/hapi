@@ -6,6 +6,14 @@ import { join } from 'node:path'
 import { buildCliArgs, classifyRecoveredProcessGeneration, createSpawnDeduplicator, probeRecoveredProcessGeneration, releaseRecoveredSpawnDedupe } from './run'
 
 describe('buildCliArgs', () => {
+    it('keeps the positional Codex resume first and carries a one-shot desktop lease separately', () => {
+        const lease = { takeover: { id: '11111111-1111-4111-8111-111111111111', expiresAt: 12345 } }
+        const args = buildCliArgs('codex', { directory: '/tmp', resumeSessionId: 'native', existingSessionId: 'hub', codexDesktopLease: lease })
+        expect(args.slice(0, 3)).toEqual(['codex', 'resume', 'native'])
+        expect(JSON.parse(args[args.indexOf('--hapi-desktop-lease') + 1])).toEqual(lease)
+        expect(() => buildCliArgs('codex', { directory: '/tmp', codexDesktopLease: {} })).toThrow('existing Codex root')
+        expect(buildCliArgs('claude', { directory: '/tmp', codexDesktopLease: {} })).not.toContain('--hapi-desktop-lease')
+    })
     it('adds --permission-mode for valid permission mode', () => {
         const args = buildCliArgs('claude', {
             directory: '/tmp',

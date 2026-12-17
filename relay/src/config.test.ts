@@ -86,7 +86,7 @@ describe('loadConfigFromEnv', () => {
 
 describe('readRelayVersion', () => {
     test('reports the version from relay/package.json', async () => {
-        const pkg = await Bun.file(new URL('../package.json', import.meta.url).pathname).json() as {
+        const pkg = await Bun.file(new URL('../package.json', import.meta.url)).json() as {
             version: string
         }
         expect(await readRelayVersion()).toBe(pkg.version)

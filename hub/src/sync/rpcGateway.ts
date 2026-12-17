@@ -5,6 +5,7 @@ import {
     AgentAvailabilityResponseSchema,
     CursorChatStoreStatusSchema,
     ListCodexSessionsRpcResponseSchema,
+    ReadCodexHistoryPageResponseSchema,
     ListOpencodeSessionsRpcResponseSchema,
     ListPiSessionsRpcResponseSchema
 } from '@hapi/protocol/apiTypes'
@@ -30,6 +31,8 @@ import type {
     GrokReasoningEffortResponse,
     ListDirectoryResponse,
     ListCodexSessionsRpcResponse,
+    ReadCodexHistoryPageRequest,
+    ReadCodexHistoryPageResponse,
     ListPiSessionsRpcResponse,
     ListOpencodeSessionsRpcResponse,
     ArchiveCodexSessionRpcResponse,
@@ -252,7 +255,8 @@ export class RpcGateway {
         // latter is adopt-stub (create/getOrCreate with id), not reopen.
         forkSession?: boolean,
         /** Fresh machine-spawn stub — distinct from reopen existingSessionId. */
-        reservedSessionId?: string
+        reservedSessionId?: string,
+        codexDesktopLease?: import('@hapi/protocol/codexDesktopLease').CodexDesktopLease
     ): Promise<
         | { type: 'success'; sessionId: string }
         | {
@@ -283,6 +287,7 @@ export class RpcGateway {
                     serviceTier,
                     existingSessionId,
                     reservedSessionId,
+                    codexDesktopLease,
                     // Local HTTP / tracking may still read sessionId; prefer
                     // reserved stub id, then reopen id.
                     sessionId: reservedSessionId ?? existingSessionId,
@@ -502,6 +507,17 @@ export class RpcGateway {
     async listCodexSessionsForMachine(machineId: string, cwd?: string | null, sessionIds?: string[]): Promise<RpcListCodexSessionsResponse> {
         const result = await this.machineRpc(machineId, RPC_METHODS.ListCodexSessions, { cwd: cwd ?? null, sessionIds }, MODEL_LIST_RPC_TIMEOUT_MS)
         return ListCodexSessionsRpcResponseSchema.parse(result)
+    }
+
+    async listCodexDesktopCatalog(machineId: string, catalogRevision?: string): Promise<RpcListCodexSessionsResponse> {
+        const result = await this.machineRpc(machineId, RPC_METHODS.ListCodexSessions,
+            { catalogOnly: true, catalogRevision }, MODEL_LIST_RPC_TIMEOUT_MS)
+        return ListCodexSessionsRpcResponseSchema.parse(result)
+    }
+
+    async readCodexHistoryPage(machineId: string, request: ReadCodexHistoryPageRequest): Promise<ReadCodexHistoryPageResponse> {
+        const result = await this.machineRpc(machineId, RPC_METHODS.ReadCodexHistoryPage, request, DEFAULT_RPC_TIMEOUT_MS)
+        return ReadCodexHistoryPageResponseSchema.parse(result)
     }
 
     async listPiSessionsForMachine(machineId: string, cwd?: string | null, sessionIds?: string[]): Promise<RpcListPiSessionsResponse> {

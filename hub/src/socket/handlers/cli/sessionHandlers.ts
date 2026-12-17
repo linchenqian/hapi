@@ -69,6 +69,7 @@ const updateStateSchema = z.object({
 })
 
 const HUB_OWNED_METADATA_KEYS = [
+    'codexDesktop',
     'supersededBySessionId',
     'opencodeClearOperation',
     'titleSuggestionAutoAttemptedAt',
@@ -483,13 +484,14 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             emitAccessError('session', data.sid, sessionAccess.reason)
             return
         }
+        let changed: string[]
         try {
-            store.recordMessagesIndeterminate(data.sid, localIds, sessionAccess.value.namespace)
+            changed = store.recordSteerDeliveryState(data.sid, localIds, 'indeterminate', sessionAccess.value.namespace)
         } catch (err) {
-            console.error('recordMessagesIndeterminate failed', err)
+            console.error('recordSteerDeliveryState (indeterminate) failed', err)
             return
         }
-        onWebappEvent?.({ type: 'messages-indeterminate', sessionId: data.sid, localIds })
+        if (changed.length) onWebappEvent?.({ type: 'messages-indeterminate', sessionId: data.sid, localIds: changed })
     })
 
     socket.on('messages-steer-state', (
@@ -514,15 +516,15 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             return
         }
         try {
-            const ok = store.recordSteerDeliveryState(
+            const changed = store.recordSteerDeliveryState(
                 data.sid,
                 localIds,
                 data.state,
                 sessionAccess.value.namespace
             )
-            reply({ ok })
-            if (ok && data.state === 'queued') {
-                onWebappEvent?.({ type: 'messages-requeued', sessionId: data.sid, localIds })
+            reply({ ok: changed.length > 0 })
+            if (changed.length && data.state === 'queued') {
+                onWebappEvent?.({ type: 'messages-requeued', sessionId: data.sid, localIds: changed })
             }
         } catch (err) {
             console.error('recordSteerDeliveryState failed', err)

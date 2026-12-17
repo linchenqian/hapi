@@ -69,6 +69,23 @@ request is made without a configured provider.
 - `HAPI_IOS_PUSH` - `relay` (default), `apns`, or `off`.
 - `HAPI_PUSH_RELAY_URL` - Shared Android/iOS push relay (default: `https://push.hapi.run`; persisted as `iosPushRelayUrl`). Independent of the `--relay` network tunnel.
 - `HAPI_SESSION_IDLE_TIMEOUT_MS` - Keep-alive-idle window in ms (default: 43200000 / 12 h; `0` disables). See "Session liveness" below.
+- `HAPI_CODEX_DESKTOP_SYNC` - Opt in with `1` to mirror native Codex desktop conversation-list metadata every 30 seconds from online Runners advertising `codex-desktop-catalog`. Reads the local SQLite index within configured workspace roots, not rollout transcripts. Reuses imported identities; preserves messages, manual HAPI titles/pins/archives, and active execution. Native archive changes follow inactive rows only. Missing/offline entries are retained. New list entries remain inactive; explicit Reopen is required only for execution, not read-only history viewing. Default namespace only; this is not two-way transcript or execution synchronization.
+
+Inactive desktop-backed Codex conversations also support read-only history on
+open when the Runner advertises `read-codex-history-page`. The ordinary messages
+API reads a bounded tail from the indexed native file, then older portions on
+demand. It never resumes, forks, locks or edits the desktop thread, and does not
+copy native rows into the Hub conversation database. Only user/assistant text
+is exposed; duplicate event records, tools, terminal output, hidden reasoning
+and media payloads are excluded. Individual text values are capped at 16K
+characters; records above 8 MiB and incomplete writes are skipped. Stable native
+file-offset IDs and a separate epoch let clients switch safely between native
+viewing and HAPI execution. A bounded 16 MiB in-memory cache covers recently read
+pages while the Mac sleeps; existing imported database history remains a
+fallback. Native views without a cached/imported page return a retryable 503
+while unavailable rather than presenting an empty conversation. Catalog updates
+invalidate only histories that were opened. Queued HAPI inputs stay visible;
+an active HAPI execution always uses its ordinary stored message stream.
 
 Official native apps register their encryption keys automatically; no push
 provider setup is needed on a fresh hub. See the [native companion push

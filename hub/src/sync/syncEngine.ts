@@ -29,6 +29,9 @@ import { CursorLegacyMigrator, type CursorLegacyMigratorOptions } from '../curso
 import { isUserInputMessage } from '../store/sessionUserActivity'
 import { EventPublisher, type SyncEventListener } from './eventPublisher'
 import { MachineCache, type Machine } from './machineCache'
+import { CodexDesktopListSync } from './codexDesktopListSync'
+import { CodexHistoryView, isNativeDesktopHistory, NativeHistoryUnavailable, type HistoryPageOptions } from './codexHistoryView'
+import { DesktopLeaseReleaseGate, DesktopLeaseReleasingError } from './desktopLeaseRelease'
 import { MessageService, type RetryIndeterminateMessageResult } from './messageService'
 import { createTitleSuggestionService, type TitleSuggestionService } from './titleSuggestion'
 import { selectForkTranscriptPrefix } from './forkTranscript'
@@ -196,6 +199,8 @@ export class SyncEngine {
     /** Completed turns whose final chat message may still be in transit. */
     private readonly titleTurnCompletedIds = new Set<string>()
     private readonly rpcGateway: RpcGateway
+    private readonly codexDesktopListSync: CodexDesktopListSync
+    private readonly codexHistoryView: CodexHistoryView
     private inactivityTimer: NodeJS.Timeout | null = null
     /** Sessions that emitted `session-ready` (Cursor ACP or validated Pi get_state). */
     private readonly sessionReadyIds = new Set<string>()
@@ -215,6 +220,11 @@ export class SyncEngine {
     private readonly opencodeClearTails = new Map<string, Promise<ClearOpencodeSessionResult>>()
     /** Serialize fork/rewind per session so concurrent native rollbacks cannot stack. */
     private readonly historyActionsInFlight = new Set<string>()
+    readonly desktopLeaseRelease = new DesktopLeaseReleaseGate()
+
+    beginDesktopIdleRelease(session: Session, proof: { id: string; pid: number; marker: string }): boolean {
+        return this.desktopLeaseRelease.begin(session, proof, this.store.messages.getUninvokedLocalMessages(session.id).length > 0)
+    }
     /**
      * Single-flight + last-good caches for session enumerations. The backing
      * RPCs can queue for tens of seconds behind a busy engine (mid-turn or
@@ -282,9 +292,28 @@ export class SyncEngine {
             this.titleSuggestionService
         )
         this.rpcGateway = new RpcGateway(io, rpcRegistry)
+        this.codexHistoryView = new CodexHistoryView({
+            session: id => this.sessionCache.getSession(id),
+            machine: id => this.machineCache.getMachine(id),
+            read: (id, request) => this.rpcGateway.readCodexHistoryPage(id, request)
+        })
+        this.codexDesktopListSync = new CodexDesktopListSync({
+            store,
+            machines: () => this.machineCache.getOnlineMachines(),
+            read: (id, revision) => this.rpcGateway.listCodexDesktopCatalog(id, revision),
+            active: id => this.sessionCache.getSession(id)?.active === true,
+            refresh: id => this.sessionCache.refreshSession(id),
+            invalidateHistory: id => {
+                if (this.codexHistoryView.invalidate(id)) this.eventPublisher.emit({ type: 'messages-invalidated', sessionId: id })
+            },
+            enabled: ['1', 'true'].includes(process.env.HAPI_CODEX_DESKTOP_SYNC ?? '')
+        })
         this.sessionCache.closeTurnsLeftOpen()
         this.reloadAll()
-        this.inactivityTimer = setInterval(() => this.expireInactive(), 5_000)
+        this.inactivityTimer = setInterval(() => {
+            this.expireInactive()
+            void this.codexDesktopListSync.tick()
+        }, 5_000)
     }
 
     setHubOwnerUserId(ownerUserId: string | number): void {
@@ -292,6 +321,7 @@ export class SyncEngine {
     }
 
     stop(): void {
+        this.codexDesktopListSync.stop()
         this.automaticTitleSuggestionService.stop()
         this.titleTurnCompletedIds.clear()
         if (this.inactivityTimer) {
@@ -507,6 +537,25 @@ export class SyncEngine {
         return this.machineCache.renameMachine(machineId, displayName)
     }
 
+    async getConversationPage(sessionId: string, options: HistoryPageOptions) {
+        const native = await this.codexHistoryView.getPage(sessionId, options)
+        if (native) {
+            // Native viewing must not hide queued/scheduled HAPI inputs.
+            if (!options.before) {
+                const queued = this.messageService.getMessagesPage(sessionId, { limit: 1 }).messages
+                    .filter(row => row.localId && row.invokedAt === null)
+                return { ...native, messages: [...native.messages, ...queued].sort((a, b) =>
+                    (a.invokedAt ?? a.createdAt) - (b.invokedAt ?? b.createdAt) || (a.seq ?? 0) - (b.seq ?? 0)) }
+            }
+            return native
+        }
+        const fallback = this.messageService.getMessagesPage(sessionId, options)
+        if (!fallback.messages.length && isNativeDesktopHistory(this.sessionCache.getSession(sessionId))) {
+            throw new NativeHistoryUnavailable()
+        }
+        return fallback
+    }
+
     getMessagesPage(
         sessionId: string,
         options: {
@@ -678,6 +727,7 @@ export class SyncEngine {
     }
 
     handleSessionEnd(payload: { sid: string; time: number; reason?: SessionEndReason }): void {
+        this.desktopLeaseRelease.ended(payload.sid)
         const before = this.sessionCache.getSession(payload.sid)
         if (before?.metadata?.opencodeClearOperation?.state === 'reserved' && payload.reason !== 'cleared') {
             const operation = before.metadata.opencodeClearOperation
@@ -1185,14 +1235,16 @@ export class SyncEngine {
             deliveryMode?: MessageDeliveryMode
         }
     ): Promise<void> {
+        if (this.desktopLeaseRelease.isReleasing(sessionId)) throw new DesktopLeaseReleasingError('Desktop handoff is releasing; resume after it becomes inactive')
         if (this.historyActionsInFlight.has(sessionId)) {
             throw new Error('Conversation history action already in progress')
         }
-        if (!this.sessionCache.getSession(sessionId)?.thinking) {
-            this.automaticTitleSuggestionService.onTurnStarted(sessionId)
+        const { actualSessionId, createdAt, dispatched } = await this.messageService.sendMessage(sessionId, payload)
+        if (!dispatched) return
+        if (!this.sessionCache.getSession(actualSessionId)?.thinking) {
+            this.automaticTitleSuggestionService.onTurnStarted(actualSessionId)
         }
-        const { actualSessionId, createdAt: activeTurnStartedAt } = await this.messageService.sendMessage(sessionId, payload)
-        this.sessionCache.markMessageQueued(actualSessionId, Date.now(), activeTurnStartedAt)
+        this.sessionCache.markMessageQueued(actualSessionId, Date.now(), createdAt)
         this.sessionCache.recordSessionActivity(actualSessionId, Date.now())
     }
 
@@ -3263,7 +3315,18 @@ export class SyncEngine {
         }
     }
 
-    async resumeSession(sessionId: string, namespace: string, opts?: { permissionMode?: PermissionMode }): Promise<ResumeSessionResult> {
+    private readonly codexResumeInFlight = new Set<string>()
+
+    async resumeSession(sessionId: string, namespace: string, opts?: { permissionMode?: PermissionMode; forceDesktopTakeover?: boolean }): Promise<ResumeSessionResult> {
+        const session = this.sessionCache.getSessionByNamespace(sessionId, namespace)
+        if (session?.metadata?.flavor !== 'codex') return this.resumeSessionImpl(sessionId, namespace, opts)
+        if (this.codexResumeInFlight.has(sessionId)) return { type: 'error', message: 'Codex resume is already in progress; wait before retrying', code: 'resume_failed' }
+        this.codexResumeInFlight.add(sessionId)
+        try { return await this.resumeSessionImpl(sessionId, namespace, opts) }
+        finally { this.codexResumeInFlight.delete(sessionId) }
+    }
+
+    private async resumeSessionImpl(sessionId: string, namespace: string, opts?: { permissionMode?: PermissionMode; forceDesktopTakeover?: boolean }): Promise<ResumeSessionResult> {
         const access = this.sessionCache.resolveSessionAccess(sessionId, namespace)
         if (!access.ok) {
             return {
@@ -3347,11 +3410,21 @@ export class SyncEngine {
         const targetMachine = this.resolveOnlineMachineForSession(
             session,
             namespace,
-            { strictMachineId: flavor === 'cursor' || ((flavor === 'pi' || flavor === 'opencode') && resumeToken !== undefined) }
+            { strictMachineId: Boolean(metadata.codexDesktop) || flavor === 'cursor' || ((flavor === 'pi' || flavor === 'opencode') && resumeToken !== undefined) }
         )
         if (!targetMachine) {
             return { type: 'error', message: 'No machine online', code: 'no_machine_online' }
         }
+
+        const desktopHandoff = flavor === 'codex' && Boolean(metadata.codexDesktop) && Boolean(resumeToken)
+            && targetMachine.metadata?.platform === 'darwin'
+            && targetMachine.metadata?.capabilities?.includes('codex-desktop-handoff') === true
+        if (opts?.forceDesktopTakeover && !desktopHandoff) {
+            return { type: 'error', message: 'Desktop takeover requires a desktop-backed Codex session and an upgraded Runner', code: 'resume_unavailable' }
+        }
+        const codexDesktopLease = desktopHandoff
+            ? { ...(opts?.forceDesktopTakeover ? { takeover: { id: randomUUID(), expiresAt: Date.now() + 90_000 } } : {}) }
+            : undefined
 
         if (flavor === 'pi' && resumeToken && targetMachine.runnerState?.capabilities?.piExistingSessionResume !== true) {
             return { type: 'error', message: 'Pi resume requires an upgraded runner', code: 'resume_failed' }
@@ -3481,7 +3554,10 @@ export class SyncEngine {
                 access.sessionId,
                 session.collaborationMode ?? undefined,
                 session.copilotAgentMode ?? undefined,
-                resumedStartingMode
+                resumedStartingMode,
+                undefined,
+                undefined,
+                codexDesktopLease
             )
 
             if (spawnResult.type !== 'success') {

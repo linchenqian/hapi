@@ -1,5 +1,6 @@
 package app.hapi.data.store
 
+import app.hapi.data.api.ApiError
 import app.hapi.data.api.MessagesApi
 import app.hapi.data.api.MessagesQuery
 import app.hapi.protocol.window.MessageStatus
@@ -18,10 +19,13 @@ import app.hapi.protocol.wire.MessagesPage
 import app.hapi.protocol.wire.MessagesResponse
 import app.hapi.protocol.wire.OptionalField
 import app.hapi.protocol.wire.QueuedStateResponse
+import app.hapi.protocol.wire.SyncEvent
 import java.io.File
+import java.io.IOException
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -41,6 +45,7 @@ import org.junit.rules.TemporaryFolder
  * reset replace (identity baseline), the cursor-no-advance guard, snapshot
  * round-trips + LRU, seed-on-resume, and Mutex discipline under parallelism.
  */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class MessageWindowStoreTest {
 
     @get:Rule
@@ -236,6 +241,180 @@ class MessageWindowStoreTest {
         request.cancel()
         request.join()
         assertEquals(false, store.state.value.isLoadingMore)
+    }
+
+    @Test
+    fun `invalidation keeps the transcript and pending input until a replacement succeeds`() = runTest {
+        val api = ScriptedMessagesApi()
+        val store = MessageWindowStore("s", api, backgroundScope)
+        api.begin(listOf(latestPage(listOf(agentRow("cached", 1, 1)), epoch = 1)))
+        store.syncTail()
+        store.appendOptimistic("local", "pending", createdAt = 2)
+        // The first refresh runs out of scripted responses (temporary failure).
+        store.onMessageEvent(SyncEvent.MessagesInvalidated(sessionId = "s"))
+        runCurrent()
+        assertEquals(listOf("cached", "local"), store.state.value.messages.map { it.id })
+        assertTrue(store.state.value.requiresLatestReset)
+        assertTrue(store.state.value.warning != null)
+        api.begin(listOf(latestPage(listOf(agentRow("current", 3, 3)), epoch = 2)))
+        store.syncTail()
+        assertEquals(listOf("local", "current"), store.state.value.messages.map { it.id })
+        assertEquals(false, store.state.value.requiresLatestReset)
+        assertNull(store.state.value.warning)
+    }
+
+    @Test
+    fun `an unavailable snapshot directory does not abort sending or applying messages`() = runTest {
+        val store = MessageWindowStore("s", ScriptedMessagesApi(), backgroundScope, WindowSnapshots(temp.newFile()))
+        store.appendOptimistic("local", "pending", createdAt = 1)
+        store.ingestSseMessages(listOf(agentRow("reply", 2, 2).asWindowMessage()))
+        assertEquals(listOf("local", "reply"), store.state.value.messages.map { it.id })
+        store.clear()
+        assertTrue(store.state.value.messages.isEmpty())
+    }
+
+    @Test
+    fun `older loading traverses child traces without waiting for invisible layouts`() = runTest {
+        val api = GatedMessagesApi()
+        val store = MessageWindowStore("s", api, backgroundScope)
+        api.release(latestPage(listOf(agentRow("tail", 6, 6)), epoch = 1, hasMore = true))
+        store.syncTail()
+        for (seq in 5L downTo 2L) {
+            val trace = agentRow("trace-$seq", seq, seq).copy(content = buildJsonObject {
+                put("role", "agent")
+                put("content", buildJsonObject {
+                    put("type", "codex")
+                    put("data", buildJsonObject { put("type", "agent-run-trace") })
+                })
+            })
+            api.release(latestPage(listOf(trace), epoch = 1, hasMore = true))
+        }
+        api.release(latestPage(listOf(agentRow("conversation", 1, 1)), epoch = 1))
+        val layouts = mutableListOf<Long>()
+        val loaded = store.fetchOlder { layouts.add(it) } as OlderLoadOutcome.Applied
+        assertEquals(listOf(1L), layouts)
+        assertEquals(false, loaded.hasMore)
+        assertEquals(listOf(6L, 5L, 4L, 3L, 2L), api.requests.filterIsInstance<MessagesQuery.Before>().map { it.beforeSeq })
+        assertEquals(listOf("conversation", "trace-2", "trace-3", "trace-4", "trace-5", "tail"),
+            store.state.value.messages.map { it.id })
+    }
+
+    @Test
+    fun `history does not automatically drain a page of hidden metadata`() = runTest {
+        val api = ScriptedMessagesApi()
+        val store = MessageWindowStore("s", api, backgroundScope)
+        val hidden = agentRow("meta", 2, 2).copy(content = buildJsonObject {
+            put("role", "agent")
+            put("content", buildJsonObject {
+                put("type", "output")
+                put("data", buildJsonObject { put("isMeta", true) })
+            })
+        })
+        api.begin(listOf(
+            latestPage(listOf(agentRow("tail", 3, 3)), epoch = 1, hasMore = true),
+            latestPage(listOf(hidden), epoch = 1, hasMore = true),
+        ))
+        store.syncTail()
+        val result = store.fetchOlder() as OlderLoadOutcome.Applied
+        assertEquals(0, result.addedRenderableCount)
+        assertEquals(2, api.requests.size)
+        assertEquals(MessagePosition(2, 2), store.state.value.oldestPosition)
+        assertEquals(listOf("tail"), store.state.value.messages.map { it.id })
+    }
+
+    @Test
+    fun `gap during cached activation never skips rows when stale GET and new live data overlap`() = runTest {
+        val api = GatedMessagesApi()
+        val store = MessageWindowStore("s", api, backgroundScope)
+        api.release(latestPage(listOf(agentRow("one", 1, 1)), epoch = 1))
+        store.syncTail()
+        store.activate()
+        val refresh = launch { store.syncTail() }
+        runCurrent()
+        store.recoverAfterGap()
+        store.ingestSseMessages(listOf(agentRow("three", 3, 3).asWindowMessage()))
+        api.release(latestPage(listOf(agentRow("one", 1, 1)), epoch = 1))
+        refresh.join()
+        runCurrent()
+        // A fresh latest request must replace the superseded activation.
+        assertEquals(List<MessagesQuery>(3) { MessagesQuery.Latest(INITIAL_PAGE_SIZE) }, api.requests)
+        api.release(latestPage(listOf(agentRow("two", 2, 2), agentRow("three", 3, 3)), epoch = 1, hasMore = true))
+        runCurrent()
+        assertEquals(listOf("two", "three"), store.state.value.messages.map { it.id })
+        assertEquals(false, store.state.value.isSyncingTail)
+    }
+
+    @Test
+    fun `interrupted multi page sync retries only the missing page even with newer live rows`() = runTest {
+        val requests = mutableListOf<MessagesQuery>()
+        val api = object : MessagesApi by ScriptedMessagesApi() {
+            override suspend fun getMessages(sessionId: String, query: MessagesQuery): MessagesResponse {
+                requests += query
+                return when (requests.size) {
+                    1 -> latestPage(listOf(agentRow("one", 1, 1)), epoch = 1)
+                    2 -> afterPage(listOf(agentRow("two", 2, 2)), epoch = 1, 2L to 2L, true).let {
+                        it.copy(page = it.page.copy(snapshotHeadAt = 3L, snapshotHeadSeq = 3L))
+                    }
+                    3 -> throw IOException("connection reset")
+                    4 -> throw ApiError(503)
+                    else -> afterPage(listOf(agentRow("three", 3, 3)), epoch = 1, 3L to 3L, false)
+                }
+            }
+        }
+        val store = MessageWindowStore("s", api, backgroundScope)
+        store.syncTail()
+        val recovery = launch { store.reconcileQueuedState() }
+        runCurrent()
+        store.ingestSseMessages(listOf(agentRow("four", 4, 4).asWindowMessage()))
+        assertEquals(MessagePosition(2L, 2L), store.state.value.newestPosition)
+        recovery.join()
+        assertEquals(5, requests.size)
+        assertEquals(List(3) { MessagesQuery.After(2, 2, 3, 3, 1, PAGE_SIZE) }, requests.takeLast(3))
+        assertEquals(listOf("one", "two", "three", "four"), store.state.value.messages.map { it.id })
+        assertNull(store.state.value.warning)
+    }
+
+    @Test
+    fun `sync reads bound transient retries and never repeat access denials`() = runTest {
+        for ((status, expectedAttempts) in listOf(503 to 3, 401 to 1, 403 to 1)) {
+            var attempts = 0
+            val api = object : MessagesApi by ScriptedMessagesApi() {
+                override suspend fun getMessages(sessionId: String, query: MessagesQuery): MessagesResponse {
+                    attempts += 1
+                    throw ApiError(status)
+                }
+            }
+            val store = MessageWindowStore("s", api, backgroundScope)
+            store.syncTail()
+            assertEquals(expectedAttempts, attempts)
+            assertTrue(store.state.value.warning != null)
+            assertEquals(false, store.state.value.isSyncingTail)
+        }
+    }
+
+    @Test
+    fun `server verdict reconciles unknown rows without overwriting a newer consumption`() = runTest {
+        val result = CompletableDeferred<QueuedStateResponse>()
+        val api = object : MessagesApi by ScriptedMessagesApi() {
+            override suspend fun getMessages(sessionId: String, query: MessagesQuery) =
+                latestPage(emptyList(), epoch = 1)
+            override suspend fun getQueuedState(sessionId: String, localIds: List<String>): QueuedStateResponse {
+                assertEquals(setOf("queued", "late"), localIds.toSet())
+                return result.await()
+            }
+        }
+        val store = MessageWindowStore("s", api, backgroundScope)
+        store.appendOptimistic(buildOptimisticMessage("queued", "hello", 1, status = MessageStatus.Indeterminate))
+        store.appendOptimistic(buildOptimisticMessage("late", "bye", 2, status = MessageStatus.Queued))
+        val recovery = launch { store.reconcileQueuedState() }
+        runCurrent()
+        store.markConsumed(listOf("late"), 10)
+        result.complete(QueuedStateResponse(listOf("queued"), emptyList(), listOf("late")))
+        recovery.join()
+        store.markIndeterminate(listOf("late"))
+        val rows = store.state.value.messages
+        assertEquals(listOf(MessageStatus.Queued, MessageStatus.Sent), rows.map { it.status })
+        assertEquals(10L, rows.last().invokedAtOrNull)
     }
 
     @Test

@@ -256,7 +256,10 @@
     <string name="chat_open_settings">Session settings</string>
     <string name="chat_session_actions">Session actions</string>
     <string name="chat_scratchlist_badge">Scratchlist</string>
-    <string name="chat_inactive_bar">Session inactive — send to resume, or</string>
+    <string name="chat_resume_placeholder">Send a message to resume…</string>
+    <string name="chat_delivery_unknown">Delivery unconfirmed</string>
+    <string name="chat_delivery_pending">Delivery is still unconfirmed. Check again shortly.</string>
+    <string name="chat_queue_missing">This message is no longer in the queue.</string>
     <string name="chat_retry">Retry</string>
     <string name="chat_loading_messages">Loading messages…</string>
     <string name="chat_loading_older">Loading older messages…</string>
@@ -655,4 +658,9 @@
 <string name="update_error_apk">Package verification failed (hash, version, package or signature). Download again; nothing was installed.</string>
 <string name="update_error_install">Cannot open the Android installer. Check device security settings.</string>
 <string name="update_error_permission">Allow this HAPI app to install unknown apps in Android settings, then tap Install again. Device security restrictions may still prevent installation.</string>
+<string name="chat_media_download">Save file</string>
+<string name="chat_media_saving">Saving…</string>
+<string name="chat_media_saved">File saved</string>
+<string name="chat_media_save_failed">Could not save. Check the connection and retry.</string>
+<string name="chat_media_unavailable">File download is unavailable here.</string>
 </resources>

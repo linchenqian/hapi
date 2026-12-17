@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
     compareSessionSummaries,
@@ -23,8 +23,9 @@ import type {
 } from '@/types/api'
 import { queryKeys } from '@/lib/query-keys'
 import { applyAgyCatalogAnnouncement } from '@/lib/agyCatalogAnnouncement'
-import { clearMessageWindow, getMessageWindowState, ingestIncomingMessages, markMessagesConsumed, markMessagesIndeterminate, markMessagesRequeued, removeOptimisticMessage, updateMessageStatus } from '@/lib/message-window-store'
+import { clearMessageWindow, ingestIncomingMessages, markMessagesConsumed, markMessagesIndeterminate, markMessagesRequeued, removeOptimisticMessage } from '@/lib/message-window-store'
 import { applySessionDetailPatch } from '@/lib/sessionPatch'
+import { useReconnectingState } from './useReconnectingState'
 
 // Pure patch-application rules live in @/lib/sessionPatch (React-free, shared
 // with the fixture generator); re-exported here so hook consumers and existing
@@ -94,12 +95,8 @@ const CONNECT_TIMEOUT_MS = 10_000
 const HEARTBEAT_WATCHDOG_INTERVAL_MS = 10_000
 const RECONNECT_BASE_DELAY_MS = 1_000
 const RECONNECT_MAX_DELAY_MS = 30_000
+const STABLE_CONNECTION_MS = 5_000
 const RECONNECT_JITTER_MS = 500
-// A hub that stays unreachable is usually offline for hours, not seconds.
-// Retrying every 30s forever costs a full TLS handshake per attempt through
-// the relay, so widen the ceiling once the fast retries have clearly failed.
-const RECONNECT_SLOW_AFTER_ATTEMPTS = 8
-const RECONNECT_SLOW_MAX_DELAY_MS = 300_000
 const INVALIDATION_BATCH_MS = 16
 
 function isSessionRecord(value: unknown): value is Session {
@@ -244,7 +241,7 @@ export function useSSE(options: {
     onDisconnect?: (reason: string) => void
     onError?: (error: unknown) => void
     onToast?: (event: ToastEvent) => void
-}): { subscriptionId: string | null } {
+}): { subscriptionId: string | null; reconnect: () => void; isReconnecting: boolean; reason: string | null } {
     const queryClient = useQueryClient()
     const onEventRef = useRef(options.onEvent)
     const onConnectRef = useRef(options.onConnect)
@@ -273,6 +270,18 @@ export function useSSE(options: {
     const lastActivityAtRef = useRef(0)
     const [reconnectNonce, setReconnectNonce] = useState(0)
     const [subscriptionId, setSubscriptionId] = useState<string | null>(null)
+    const { isReconnecting, reason, reportConnect, reportDisconnect } = useReconnectingState()
+    const reconnect = useCallback(() => {
+        if (reconnectTimerRef.current) {
+            clearTimeout(reconnectTimerRef.current)
+            reconnectTimerRef.current = null
+        }
+        reconnectAttemptRef.current = 0
+        reconnectDeferredRef.current = getVisibilityState() === 'hidden'
+        if (!reconnectDeferredRef.current) {
+            setReconnectNonce(value => value + 1)
+        }
+    }, [])
 
     useEffect(() => {
         onEventRef.current = options.onEvent
@@ -298,8 +307,15 @@ export function useSSE(options: {
     const scope = options.scope ?? 'full'
 
     const subscriptionKey = useMemo(() => {
-        return `${scope}|${subscription.all ? '1' : '0'}|${subscription.sessionId ?? ''}|${subscription.machineId ?? ''}`
-    }, [scope, subscription.all, subscription.sessionId, subscription.machineId])
+        return JSON.stringify([options.baseUrl, scope, Boolean(subscription.all), subscription.sessionId, subscription.machineId])
+    }, [options.baseUrl, scope, subscription.all, subscription.sessionId, subscription.machineId])
+
+    // A new chat should never inherit the previous chat's banner or backoff.
+    useEffect(() => {
+        reportConnect()
+        reconnectAttemptRef.current = 0
+        reconnectDeferredRef.current = false
+    }, [subscriptionKey, options.enabled, reportConnect])
 
     useEffect(() => {
         if (!options.enabled) {
@@ -319,6 +335,7 @@ export function useSSE(options: {
             }
             reconnectAttemptRef.current = 0
             reconnectDeferredRef.current = false
+            lastEventCursorRef.current = null
             setSubscriptionId(null)
             return
         }
@@ -334,6 +351,7 @@ export function useSSE(options: {
         const eventSource = new EventSource(url)
         let disconnectNotified = false
         let reconnectRequested = false
+        let handshakeAt: number | null = null
         eventSourceRef.current = eventSource
         lastActivityAtRef.current = Date.now()
 
@@ -350,15 +368,16 @@ export function useSSE(options: {
                 return
             }
 
-            const attempt = reconnectAttemptRef.current
-            const maxDelay = attempt >= RECONNECT_SLOW_AFTER_ATTEMPTS
-                ? RECONNECT_SLOW_MAX_DELAY_MS
-                : RECONNECT_MAX_DELAY_MS
+            // A proxy can complete the handshake then immediately drop the
+            // stream. Reset backoff only after a sustained connection.
+            const attempt = handshakeAt !== null && Date.now() - handshakeAt >= STABLE_CONNECTION_MS
+                ? 0
+                : reconnectAttemptRef.current
             // First attempt reconnects immediately (jitter only) — backoff is
             // for repeated failures, not for the initial recovery.
             const exponentialDelay = attempt === 0
                 ? 0
-                : Math.min(maxDelay, RECONNECT_BASE_DELAY_MS * (2 ** (attempt - 1)))
+                : Math.min(RECONNECT_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * (2 ** (attempt - 1)))
             const jitter = Math.floor(Math.random() * (RECONNECT_JITTER_MS + 1))
             reconnectAttemptRef.current = attempt + 1
             if (reconnectTimerRef.current) {
@@ -366,6 +385,10 @@ export function useSSE(options: {
             }
             reconnectTimerRef.current = setTimeout(() => {
                 reconnectTimerRef.current = null
+                if (getVisibilityState() === 'hidden') {
+                    reconnectDeferredRef.current = true
+                    return
+                }
                 setReconnectNonce((value) => value + 1)
             }, exponentialDelay + jitter)
         }
@@ -375,6 +398,7 @@ export function useSSE(options: {
                 return
             }
             disconnectNotified = true
+            reportDisconnect(reason)
             onDisconnectRef.current?.(reason)
         }
 
@@ -643,6 +667,10 @@ export function useSSE(options: {
             }
 
             if (event.type === 'connection-changed') {
+                clearTimeout(connectDeadlineTimer)
+                handshakeAt ??= Date.now()
+                reconnectDeferredRef.current = false
+                reportConnect()
                 const data = event.data
                 if (data && typeof data === 'object' && 'subscriptionId' in data) {
                     const nextId = (data as { subscriptionId?: unknown }).subscriptionId
@@ -666,6 +694,11 @@ export function useSSE(options: {
 
             if (shouldInvalidateSessionListForEvent(scope, event.type)) {
                 queueSessionListInvalidation()
+            }
+
+            // The stored id may not have reached the optimistic row yet.
+            if (event.type === 'message-cancelled') {
+                removeOptimisticMessage(event.sessionId, event.localId || event.messageId, event.messageId)
             }
 
             if (scope === 'global' && MESSAGE_STREAM_EVENT_TYPES.has(event.type)) {
@@ -694,9 +727,6 @@ export function useSSE(options: {
                 if (event.type === 'messages-requeued') {
                     markMessagesRequeued(event.sessionId, event.localIds)
                 }
-                if (event.type === 'message-cancelled') {
-                    removeOptimisticMessage(event.sessionId, event.messageId)
-                }
                 onEventRef.current(event)
                 return
             }
@@ -711,12 +741,6 @@ export function useSSE(options: {
 
             if (event.type === 'messages-requeued') {
                 markMessagesRequeued(event.sessionId, event.localIds)
-            }
-
-            if (event.type === 'message-cancelled') {
-                // Remove the cancelled message from the store. If the local
-                // optimistic removal already cleared it, this is a no-op.
-                removeOptimisticMessage(event.sessionId, event.messageId)
             }
 
             if (event.type === 'message-received') {
@@ -783,6 +807,7 @@ export function useSSE(options: {
         }
 
         const handleMessage = (message: MessageEvent<string>) => {
+            if (eventSourceRef.current !== eventSource) return
             if (typeof message.data !== 'string') {
                 return
             }
@@ -814,36 +839,28 @@ export function useSSE(options: {
         }
 
         eventSource.onmessage = handleMessage
-        // A connection attempt that never reaches OPEN within CONNECT_TIMEOUT_MS
-        // is likely hung on a dead pooled socket (common right after a
-        // suspended mobile tab resumes). Abandon it and retry on a fresh
-        // connection. force bypasses the one-shot reconnectRequested guard: a
-        // hung attempt is a new attempt cycle, not a duplicate of the previous
-        // reconnect request.
+        // Response headers alone do not establish a usable connection: a
+        // buffering proxy can leave OPEN hanging without the hub handshake.
         const connectDeadlineTimer = setTimeout(() => {
             if (eventSourceRef.current !== eventSource) {
-                return
-            }
-            if (eventSource.readyState === EventSource.OPEN) {
                 return
             }
             requestReconnect('connect-timeout', true)
         }, CONNECT_TIMEOUT_MS)
 
         eventSource.onopen = () => {
-            clearTimeout(connectDeadlineTimer)
+            if (eventSourceRef.current !== eventSource) return
             if (reconnectTimerRef.current) {
                 clearTimeout(reconnectTimerRef.current)
                 reconnectTimerRef.current = null
             }
-            reconnectAttemptRef.current = 0
-            reconnectDeferredRef.current = false
             disconnectNotified = false
             lastActivityAtRef.current = Date.now()
             // onConnect intentionally does NOT fire here: it fires on the
             // connection-changed handshake, which carries the resume verdict.
         }
         eventSource.onerror = (error) => {
+            if (eventSourceRef.current !== eventSource) return
             onErrorRef.current?.(error)
             if (eventSource.readyState === EventSource.CLOSED) {
                 requestReconnect('closed')
@@ -877,13 +894,15 @@ export function useSSE(options: {
         // browser ever noticing, so a missed heartbeat interval at resume
         // already warrants a proactive reconnect.
         const onVisibilityChange = () => {
-            if (getVisibilityState() !== 'visible') return
+            if (getVisibilityState() !== 'visible') {
+                if (reconnectTimerRef.current) reconnect()
+                return
+            }
             // A retry fell due while the tab was hidden and was deliberately
             // not scheduled. Run it now, before the identity guard below:
             // requestReconnect has already cleared eventSourceRef.
             if (reconnectDeferredRef.current) {
-                reconnectDeferredRef.current = false
-                setReconnectNonce((value) => value + 1)
+                reconnect()
                 return
             }
             if (eventSourceRef.current !== eventSource) return
@@ -892,18 +911,22 @@ export function useSSE(options: {
             }
         }
         document.addEventListener('visibilitychange', onVisibilityChange)
+        // A network change can leave an old socket OPEN without further
+        // frames. Bypass the backoff and replay from the last applied id.
+        window.addEventListener('online', reconnect)
 
         return () => {
             clearInterval(watchdogTimer)
             clearTimeout(connectDeadlineTimer)
             document.removeEventListener('visibilitychange', onVisibilityChange)
+            window.removeEventListener('online', reconnect)
             if (invalidationTimerRef.current) {
                 clearTimeout(invalidationTimerRef.current)
                 invalidationTimerRef.current = null
             }
-            pendingInvalidationsRef.current.sessions = false
-            pendingInvalidationsRef.current.machines = false
-            pendingInvalidationsRef.current.sessionIds.clear()
+            // The cursor may already cover this batch. Dropping it on
+            // reconnect would make a successful replay skip its changes.
+            flushInvalidations()
             if (reconnectTimerRef.current) {
                 clearTimeout(reconnectTimerRef.current)
                 reconnectTimerRef.current = null
@@ -914,7 +937,7 @@ export function useSSE(options: {
             }
             setSubscriptionId(null)
         }
-    }, [options.baseUrl, options.enabled, options.scope, options.token, scope, subscriptionKey, queryClient, reconnectNonce])
+    }, [options.baseUrl, options.enabled, options.scope, options.token, scope, subscriptionKey, queryClient, reconnectNonce, reconnect, reportConnect, reportDisconnect])
 
-    return { subscriptionId }
+    return { subscriptionId, reconnect, isReconnecting, reason }
 }

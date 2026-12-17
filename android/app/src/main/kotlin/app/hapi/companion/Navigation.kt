@@ -476,7 +476,11 @@ fun HapiNavigation() {
             ChatHost(
                 viewModel = holder.viewModel,
                 media = remember(hubGraph, sessionId) {
-                    ChatMedia(hubGraph.imageLoader) { imageId ->
+                    ChatMedia(hubGraph.imageLoader, downloads = app.hapi.companion.feature.chat.GeneratedMediaDownloads(hubGraph.scope) { imageId, destination ->
+                        app.hapi.companion.feature.chat.saveGeneratedMediaDocument(appContext.cacheDir, appContext.contentResolver, destination) { output ->
+                            hubGraph.session.api.downloadGeneratedMedia(sessionId, imageId, output)
+                        }
+                    }) { imageId ->
                         hubGraph.generatedImageUrl(sessionId, imageId)
                     }
                 },

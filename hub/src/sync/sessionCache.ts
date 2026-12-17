@@ -239,13 +239,15 @@ export class SessionCache {
         })()
 
         const session: Session = {
-            hasConversationContent: this.store.messages.hasConversationContent(sessionId),
+            hasConversationContent: this.store.messages.hasConversationContent(sessionId) || metadata?.codexDesktop?.hasUserEvents === true,
             id: stored.id,
             namespace: stored.namespace,
             seq: stored.seq,
-            createdAt: stored.createdAt,
+            createdAt: metadata?.codexDesktop?.createdAt ?? stored.createdAt,
             updatedAt: stored.updatedAt,
-            lastUserMessageAt: stored.lastUserMessageAt,
+            // Native activity orders desktop entries without replaying history;
+            // retain any newer user input already synchronized through HAPI.
+            lastUserMessageAt: Math.max(stored.lastUserMessageAt ?? 0, metadata?.codexDesktop?.modifiedAt ?? 0) || undefined,
             pinned: stored.pinned,
             globalPinned: stored.globalPinned,
             active: existing?.active ?? stored.active,
@@ -285,7 +287,7 @@ export class SessionCache {
 
     refreshConversationContent(sessionId: string): void {
         const session = this.sessions.get(sessionId)
-        const hasContent = this.store.messages.hasConversationContent(sessionId)
+        const hasContent = this.store.messages.hasConversationContent(sessionId) || session?.metadata?.codexDesktop?.hasUserEvents === true
         if (session && session.hasConversationContent !== hasContent) {
             session.hasConversationContent = hasContent
             this.publisher.emit({ type: 'session-updated', sessionId, data: { ...session } })

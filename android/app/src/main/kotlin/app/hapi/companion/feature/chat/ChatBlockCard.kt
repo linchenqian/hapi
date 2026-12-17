@@ -32,6 +32,7 @@ import coil.ImageLoader
  */
 data class ChatMedia(
     val imageLoader: ImageLoader?,
+    val downloads: GeneratedMediaDownloads? = null,
     val generatedImageUrl: (imageId: String) -> String?,
 )
 

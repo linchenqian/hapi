@@ -33,6 +33,34 @@ import okio.Buffer
 /** Request/response shapes of [HapiApi] against MockWebServer. */
 class HapiApiTest {
 
+    @Test fun `generated APK download streams authenticated bytes without image decoding`() {
+        val bytes = ByteArray(1024 * 1024 + 17) { (it % 251).toByte() }
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/vnd.android.package-archive")
+            .setBody(Buffer().write(bytes)))
+        val output = java.io.ByteArrayOutputStream()
+        var maxWrite = 0
+        val sink = object : java.io.OutputStream() {
+            override fun write(value: Int) { output.write(value) }
+            override fun write(buffer: ByteArray, offset: Int, count: Int) {
+                maxWrite = maxOf(maxWrite, count); output.write(buffer, offset, count)
+            }
+        }
+        val count = runBlocking { session.api.downloadGeneratedMedia("s1", "apk", sink) }
+        assertEquals(bytes.size.toLong(), count)
+        assertContentEquals(bytes, output.toByteArray())
+        assertTrue(maxWrite <= 64 * 1024)
+        val request = server.takeRequest()
+        assertEquals("/api/sessions/s1/generated-images/apk", request.path)
+        assertEquals("Bearer $jwt", request.getHeader("Authorization"))
+    }
+
+    @Test fun `a missing generated file never saves the JSON error as an APK`() {
+        server.enqueue(ok("{\"error\":\"not found\"}").setResponseCode(404))
+        val output = java.io.ByteArrayOutputStream()
+        runBlocking { assertFailsWith<ApiError> { session.api.downloadGeneratedMedia("s1", "missing", output) } }
+        assertEquals(0, output.size())
+    }
+
     private lateinit var server: MockWebServer
     private lateinit var session: HubSession
     private val jwt = fakeJwt(expSeconds = 4_000_000_000)

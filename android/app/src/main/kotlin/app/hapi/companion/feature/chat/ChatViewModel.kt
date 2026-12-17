@@ -237,6 +237,8 @@ sealed interface ChatNotice {
     data object ResumeFailed : ChatNotice
     data object QueuedEditKeptDraft : ChatNotice
     data object QueuedAlreadyDelivered : ChatNotice
+    data object QueueMissing : ChatNotice
+    data object DeliveryPending : ChatNotice
     data object PermissionAlreadyHandled : ChatNotice
 
     /** `DELETE` answered 409 — the session is still active (archive first). */
@@ -441,6 +443,7 @@ class ChatViewModel(
     }
     private val importingShare = MutableStateFlow(false)
     private val draftReady = CompletableDeferred<Unit>()
+    private val draftEdited = AtomicBoolean(false)
     private val importedShares = mutableSetOf<String>()
     private val importedShareTexts = mutableSetOf<String>()
     private val importedSharedFiles = mutableSetOf<String>()
@@ -646,9 +649,7 @@ class ChatViewModel(
 
             launch(workerContext) {
                 if (preservingHistory) return@launch
-                runCatching { store.syncTail() }
-                // Now that sends exist, verify optimistic queued rows against
-                // the hub on every chat open (web queued-state reconciliation).
+                // Reconciliation already drains the tail before checking the queue.
                 runCatching { store.reconcileQueuedState() }
             }
             launch(workerContext) { restoreDraft() }
@@ -874,6 +875,7 @@ class ChatViewModel(
 
     fun setComposerText(text: String) {
         if (importingShare.value) return
+        draftEdited.set(true)
         // Fetch the RPC command list on the transition INTO slash mode (the
         // web refetches when the menu opens) — not on every keystroke, so a
         // wedged CLI cannot be hammered while the user types a command.
@@ -1022,26 +1024,29 @@ class ChatViewModel(
             return
         }
         val text = composerText.value.trim()
+        if (!sendInFlight.compareAndSet(expect = false, update = true)) return
         val attachmentMetadata = attachments.consume()
-        if (text.isEmpty() && attachmentMetadata == null) return
+        if (text.isEmpty() && attachmentMetadata == null) {
+            sendInFlight.value = false
+            return
+        }
+        draftEdited.set(true)
         composerText.value = ""
         draftJob?.cancel()
-        sendInFlight.value = true
         scope.launch {
             try {
                 drafts?.let { runCatching { it.clear(sessionId) } }
                 if (attachmentMetadata == null && (text == "/clear" || text == "/new") &&
                     sessionStore.sessionDetail(sessionId).first()?.metadata?.capabilities?.concurrentClients == true) {
-                    sendInFlight.value = true
                     try {
                         val result = api.clearConversation(sessionId)
                         _events.tryEmit(ChatEvent.SessionSuperseded(result.sessionId))
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (error: Exception) {
-                        composerText.value = text
+                        composerText.compareAndSet("", text)
                         _events.tryEmit(ChatEvent.Notice(ChatNotice.ReopenFailed(error.message)))
-                    } finally { sendInFlight.value = false }
+                    }
                     return@launch
                 }
                 performSend(
@@ -1067,24 +1072,27 @@ class ChatViewModel(
 
     /** Tap-to-retry on a failed optimistic row: re-fires the send with the same localId. */
     fun retryFailedMessage(localId: String) {
-        if (sendInFlight.value) return
+        if (!sendInFlight.compareAndSet(expect = false, update = true)) return
         scope.launch {
-            val store = awaitWindowStore()
-            val row = store.state.value.messages
-                .firstOrNull { it.localId == localId && it.status == MessageStatus.Failed }
-                ?: return@launch
-            val payload = sendPayloadOf(row) ?: return@launch
-            performSend(
-                text = payload.text,
-                localId = localId,
-                createdAt = row.createdAt,
-                // A retry cannot prove the original turn is still live —
-                // steer degrades to queue (web `getRetryDeliveryMode`).
-                deliveryMode = "queue",
-                attachments = payload.attachments,
-                scheduledAt = row.wire.scheduledAt,
-                isRetry = true,
-            )
+            try {
+                val store = awaitWindowStore()
+                val row = store.state.value.messages.firstOrNull {
+                    it.localId == localId && it.isOptimistic && it.status == MessageStatus.Failed && it.invokedAtOrNull == null
+                } ?: return@launch
+                val payload = sendPayloadOf(row) ?: return@launch
+                performSend(
+                    text = payload.text,
+                    localId = localId,
+                    createdAt = row.createdAt,
+                    // A retry cannot prove the original turn is still live.
+                    deliveryMode = "queue",
+                    attachments = payload.attachments,
+                    scheduledAt = row.wire.scheduledAt,
+                    isRetry = true,
+                )
+            } finally {
+                sendInFlight.value = false
+            }
         }
     }
 
@@ -1117,42 +1125,37 @@ class ChatViewModel(
         check(scheduledAt == null || attachments.isNullOrEmpty()) {
             "scheduled sends cannot carry attachments"
         }
-        sendInFlight.value = true
-        try {
-            val store = awaitWindowStore()
-            if (isRetry) {
-                store.updateStatus(localId, MessageStatus.Sending)
-            } else {
-                store.appendOptimistic(
-                    localId = localId,
-                    text = text,
-                    attachments = attachments,
-                    scheduledAt = scheduledAt,
-                    deliveryMode = deliveryMode,
-                    createdAt = createdAt,
-                )
-            }
-            val request = SendMessageRequest(
-                text = text,
+        val store = awaitWindowStore()
+        if (isRetry) {
+            store.updateStatus(localId, MessageStatus.Sending)
+        } else {
+            store.appendOptimistic(
                 localId = localId,
+                text = text,
                 attachments = attachments,
                 scheduledAt = scheduledAt,
                 deliveryMode = deliveryMode,
+                createdAt = createdAt,
             )
-            try {
-                api.sendMessage(sessionId, request)
-                store.updateStatus(localId, successStatus())
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (error: Exception) {
-                if (error.isSessionInactive()) {
-                    resumeAndRetry(store, request, localId)
-                } else {
-                    store.updateStatus(localId, MessageStatus.Failed)
-                }
+        }
+        val request = SendMessageRequest(
+            text = text,
+            localId = localId,
+            attachments = attachments,
+            scheduledAt = scheduledAt,
+            deliveryMode = deliveryMode,
+        )
+        try {
+            api.sendMessage(sessionId, request)
+            store.updateStatus(localId, successStatus())
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            if (error.isSessionInactive()) {
+                resumeAndRetry(store, request, localId)
+            } else {
+                store.updateStatus(localId, MessageStatus.Failed)
             }
-        } finally {
-            sendInFlight.value = false
         }
     }
 
@@ -1348,12 +1351,26 @@ class ChatViewModel(
                     response.localId?.let { awaitWindowStore().markRequeued(listOf(it)) }
                 } else if (response.status == "not-found") {
                     awaitWindowStore().removeMessage(messageId)
-                    _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed("Message is no longer available")))
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.QueueMissing))
                 } else if (response.status == "retry-unavailable") {
-                    _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed("Delivery is still being resolved")))
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliveryPending))
                 }
-            } catch (error: Exception) {
-                _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed(error.message)))
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // The retry POST may have reached the Hub. Only read back the
+                // verdict; never re-submit a potentially accepted user turn.
+                val store = awaitWindowStore()
+                try {
+                    store.reconcileQueuedState()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    // Leave the unconfirmed row available for manual recovery.
+                }
+                if (store.state.value.messages.any { it.id == messageId && it.status == MessageStatus.Indeterminate }) {
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliveryPending))
+                }
             } finally {
                 queuedOpPending.value = false
             }
@@ -1812,7 +1829,7 @@ class ChatViewModel(
         if (draftReady.isCompleted) return
         try {
             val draft = drafts?.load(sessionId)
-            if (composerText.value.isEmpty() && draft != null) composerText.value = draft
+            if (draft != null && !draftEdited.get()) composerText.compareAndSet("", draft)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

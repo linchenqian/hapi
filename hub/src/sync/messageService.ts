@@ -187,8 +187,9 @@ export class MessageService {
         localId: string,
     ): CancelQueuedMessageResult {
         const invokedAt = Date.now()
-        this.store.messages.markMessagesInvoked(sessionId, [localId], invokedAt)
-        this.publisher.emit({ type: 'messages-consumed', sessionId, localIds: [localId], invokedAt })
+        if (this.store.messages.markMessagesInvoked(sessionId, [localId], invokedAt)) {
+            this.publisher.emit({ type: 'messages-consumed', sessionId, localIds: [localId], invokedAt })
+        }
         const settled = this.store.messages.lookupQueuedMessage(sessionId, localId)
         return settled.status === 'invoked'
             ? settled
@@ -667,13 +668,20 @@ export class MessageService {
             return { status: 'busy', localId }
         }
 
-        // Phase 3: CLI confirmed removal.  Now DELETE the DB row and broadcast SSE.
-        this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
+        // A different CLI socket may have confirmed consumption during the
+        // round trip. Only the guarded DELETE authorizes a cancellation event.
+        if (!this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)) {
+            const settled = this.store.messages.lookupQueuedMessage(sessionId, resolvedId)
+            if (settled.status === 'invoked') return settled
+            if (settled.status !== 'absent') return { status: 'busy', localId }
+            return { status: 'cancelled', localId }
+        }
         this.forgetScheduledMatureNotified([localId])
         this.publisher.emit({
             type: 'message-cancelled',
             sessionId,
-            messageId
+            messageId,
+            localId
         })
 
         return { status: 'cancelled', localId }
@@ -715,6 +723,12 @@ export class MessageService {
                 ? { status: 'invoked', message: toDecryptedMessage(settled.message) }
                 : { status: 'not-found' }
         }
+        const refreshed = this.store.messages.lookupQueuedMessage(sessionId, lookup.resolvedId)
+        if (refreshed.status === 'invoked') {
+            return { status: 'invoked', message: toDecryptedMessage(refreshed.message) }
+        }
+        if (refreshed.status === 'absent') return { status: 'not-found' }
+        if (refreshed.status === 'queued') return { status: 'already-queued', localId: lookup.localId }
         if (cancelResult === 'in-flight' || cancelResult === 'timeout') {
             return { status: 'retry-unavailable', localId: lookup.localId }
         }
@@ -722,17 +736,12 @@ export class MessageService {
             && cancelResult !== 'removed') {
             return { status: 'retry-unavailable', localId: lookup.localId }
         }
-        const refreshed = this.store.messages.lookupQueuedMessage(sessionId, messageId)
-        if (refreshed.status === 'invoked') {
-            return { status: 'invoked', message: toDecryptedMessage(refreshed.message) }
-        }
-        if (refreshed.status === 'absent') return { status: 'not-found' }
         if (refreshed.status === 'dispatching') {
             const changed = this.store.messages.setMessagesDeliveryState(sessionId, [lookup.localId], 'indeterminate')
             if (changed === 0) return { status: 'retry-unavailable', localId: lookup.localId }
         }
 
-        const message = this.store.messages.claimIndeterminateMessage(sessionId, messageId)
+        const message = this.store.messages.claimIndeterminateMessage(sessionId, lookup.resolvedId)
         if (!message || !message.localId) return { status: 'not-found' }
 
         const update = {
@@ -754,26 +763,32 @@ export class MessageService {
             }
         }
         const room = this.io.of('/cli').to(roomName)
-        const accepted = await new Promise<boolean>((resolve) => {
+        const outcome = await new Promise<'consumed' | 'accepted' | 'unknown'>((resolve) => {
             room.timeout(500).emit(
                 'update',
                 update,
-                (_err: Error | null, responses: Array<{ accepted?: boolean }>) => {
-                    resolve(responses?.some((response) => response.accepted === true) ?? false)
+                (_err: Error | null, responses: Array<{ accepted?: boolean; consumed?: boolean }>) => {
+                    if (responses?.some(response => response.consumed === true)) return resolve('consumed')
+                    resolve(responses?.some(response => response.accepted === true) ? 'accepted' : 'unknown')
                 }
             )
         })
-        if (!accepted) {
+        // Retry ACKs can race a separate consumption or uncertainty event.
+        // An accepted ACK means buffered, not consumed; it can only release
+        // our own pending dispatch, never overwrite a newer outcome.
+        const settled = outcome === 'consumed'
+            ? this.recordConsumedAcknowledgement(sessionId, message.localId)
+            : this.store.messages.lookupQueuedMessage(sessionId, message.id)
+        if (settled.status === 'invoked') return { status: 'invoked', message: toDecryptedMessage(settled.message) }
+        if (settled.status === 'absent' || settled.status === 'cancelled') return { status: 'not-found' }
+        if (settled.status === 'queued') return { status: 'already-queued', localId: message.localId }
+        if (settled.status !== 'dispatching') return { status: 'retry-unavailable', localId: message.localId }
+        if (outcome !== 'accepted') {
             this.store.messages.setMessagesDeliveryState(sessionId, [message.localId], 'indeterminate')
             this.publisher.emit({ type: 'messages-indeterminate', sessionId, localIds: [message.localId] })
             return { status: 'retry-unavailable', localId: message.localId }
         }
-        const requeued = this.store.messages.setMessagesDeliveryState(sessionId, [message.localId], 'queued')
-        if (requeued === 0) {
-            const settled = this.store.messages.lookupQueuedMessage(sessionId, message.id)
-            if (settled.status === 'invoked') return { status: 'invoked', message: toDecryptedMessage(settled.message) }
-            return { status: 'retry-unavailable', localId: message.localId }
-        }
+        this.store.messages.setMessagesDeliveryState(sessionId, [message.localId], 'queued')
         this.publisher.emit({ type: 'messages-requeued', sessionId, localIds: [message.localId] })
         return { status: 'retried', localId: message.localId }
         } finally {
@@ -856,7 +871,7 @@ export class MessageService {
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
         }
-    ): Promise<{ actualSessionId: string; createdAt: number }> {
+    ): Promise<{ actualSessionId: string; createdAt: number; dispatched: boolean }> {
         // Defence-in-depth invariant for non-REST callers (Telegram bot, MCP,
         // internal callers).  Attachment paths live under the CLI session's
         // upload directory which `cleanupUploadDir` purges on session end; a
@@ -907,8 +922,7 @@ export class MessageService {
         const cliContent = inserted.inserted
             ? msg.content
             : contentForDeferredDelivery(msg.content)
-        const shouldEmitToCli = msg.deliveryState !== 'indeterminate'
-        this.onSessionActivity?.(actualSessionId, msg.createdAt)
+        if (inserted.inserted) this.onSessionActivity?.(actualSessionId, msg.createdAt)
 
         // Only emit to CLI if the message is not scheduled for the future.
         // Mature or non-scheduled messages go through immediately; future scheduled
@@ -917,7 +931,9 @@ export class MessageService {
         // the pre-insert `now` capture could misclassify a borderline scheduledAt
         // as future when it has already become past by the time we check.
         const isFutureScheduled = msg.scheduledAt !== null && msg.scheduledAt > Date.now()
-        if (shouldEmitToCli && !isFutureScheduled && !this.store.isOpenCodeClearDeliveryGated(actualSessionId)) {
+        const dispatched = msg.invokedAt === null && msg.deliveryState !== 'indeterminate'
+            && !isFutureScheduled && !this.store.isOpenCodeClearDeliveryGated(actualSessionId)
+        if (dispatched) {
             const update = {
                 id: msg.id,
                 seq: msg.seq,
@@ -952,7 +968,7 @@ export class MessageService {
                 ...(msg.deliveryState ? { deliveryState: msg.deliveryState } : {})
             }
         })
-        return { actualSessionId, createdAt: msg.createdAt }
+        return { actualSessionId, createdAt: msg.createdAt, dispatched }
     }
 
     /**

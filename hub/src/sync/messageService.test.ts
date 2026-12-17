@@ -61,6 +61,7 @@ type AckCallback = (
     err: Error | null,
     responses: Array<{
         removed: boolean
+        accepted?: boolean
         inFlight?: boolean
         indeterminate?: boolean
         consumed?: boolean
@@ -101,6 +102,59 @@ function makePublisher() {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+describe('delivery resolution across delayed socket ACKs', () => {
+    it('does not cancel a prompt consumed while a different socket acknowledges removal', async () => {
+        const store = makeStore()
+        const session = makeSession(store, 'late-removal')
+        const msg = store.messages.addMessage(session.id, { role: 'user' }, 'pending')
+        const publisher = makePublisher()
+        const io = makeIo(ack => {
+            store.messages.markMessagesInvoked(session.id, ['pending'], 123)
+            ack(null, [{ removed: true }])
+        })
+        const service = new MessageService(store, io, publisher as unknown as EventPublisher)
+        expect(await service.cancelQueuedMessage(session.id, msg.id)).toMatchObject({
+            status: 'invoked', message: { invokedAt: 123 }
+        })
+        expect(publisher.events).toEqual([])
+    })
+
+    for (const outcome of ['consumed-ack', 'timeout-after-invocation', 'late-indeterminate'] as const) {
+        it(`preserves newer evidence during explicit retry: ${outcome}`, async () => {
+            const store = makeStore()
+            const session = makeSession(store, 'retry-race')
+            const msg = store.messages.addMessage(session.id, { role: 'user' }, 'pending')
+            store.messages.markMessagesIndeterminate(session.id, ['pending'])
+            const publisher = makePublisher()
+            let attempts = 0
+            const io = makeIo(ack => {
+                if (++attempts === 1) return ack(null, [{ removed: true }])
+                if (outcome === 'consumed-ack') {
+                    ack(null, [{ removed: false, accepted: false, consumed: true }])
+                } else if (outcome === 'timeout-after-invocation') {
+                    store.messages.markMessagesInvoked(session.id, ['pending'], 123)
+                    ack(new Error('timeout'), [])
+                } else {
+                    store.messages.markMessagesIndeterminate(session.id, ['pending'])
+                    ack(null, [{ removed: false, accepted: true }])
+                }
+            })
+            const service = new MessageService(store, io, publisher as unknown as EventPublisher)
+            const result = await service.retryIndeterminateMessage(session.id, msg.id)
+            expect(attempts).toBe(2)
+            if (outcome === 'late-indeterminate') {
+                expect(result.status).toBe('retry-unavailable')
+                expect(store.messages.lookupQueuedMessage(session.id, msg.id).status).toBe('indeterminate')
+                expect(publisher.events).toEqual([])
+            } else {
+                expect(result.status).toBe('invoked')
+                expect(store.messages.lookupQueuedMessage(session.id, msg.id).status).toBe('invoked')
+                expect(publisher.events.map(event => event.type)).toEqual(outcome === 'consumed-ack' ? ['messages-consumed'] : [])
+            }
+        })
+    }
+})
 
 describe('MessageService goal status filtering', () => {
     it('does not discard or replay an uncertain shared input on a not-found cancellation ACK', async () => {
@@ -1245,6 +1299,25 @@ describe('MessageService.sendMessage deliveryMode', () => {
         } as unknown as Server
         return { io, cliEmitted }
     }
+
+    it('never resubmits consumed prompts after a lost HTTP response or CLI reconnect', async () => {
+        const store = makeStore()
+        const session = makeSession(store, 'consumed-retry')
+        const publisher = makePublisher()
+        const { io, cliEmitted } = makeTrackingIo()
+        const service = new MessageService(store, io, publisher as unknown as EventPublisher)
+        const payload = { text: 'run once', localId: 'prompt' }
+        await service.sendMessage(session.id, payload)
+        store.messages.markMessagesInvoked(session.id, ['prompt'], 123)
+        await service.sendMessage(session.id, payload)
+        expect(cliEmitted).toHaveLength(1)
+        expect(publisher.events.at(-1)).toMatchObject({
+            type: 'message-received', message: { localId: 'prompt', invokedAt: 123 }
+        })
+        await service.sendMessage(session.id, { text: 'new prompt', localId: 'new-prompt' })
+        const backfill = service.getDeliverableMessagesAfter(session.id, { afterSeq: 0, limit: 1, now: Date.now() })
+        expect(backfill.map(message => message.localId)).toEqual(['new-prompt'])
+    })
 
     it('skips the OpenCode delivery-gate scan when heartbeat replay has no queued messages', () => {
         const store = makeStore()

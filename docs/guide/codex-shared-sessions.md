@@ -117,6 +117,29 @@ endpoints/tokens never go into HAPI session metadata or SSE.
 
 ## Current boundaries
 
+### Desktop-mirrored conversation handoff (personal build)
+
+Opening a desktop-mirrored conversation reads history without resuming it.
+On send, an upgraded Runner starts a dedicated, single-root execution. If native
+Codex reports an active writer, Web asks for explicit force-takeover consent.
+On macOS only, this can send **SIGTERM** to the same-user, generation-verified
+app-server child of the desktop App that holds this thread's writer file. It
+never exits the whole App, signals a HAPI worker/unknown owner, or uses SIGKILL
+on the desktop child. The desktop child can serve **other desktop threads**;
+the confirmation warns that these may also be interrupted. Confirmation is
+short-lived and consumed durably before resume; relaunch cannot reuse it.
+
+After 30 idle seconds, the dedicated execution checks native turns, descendants,
+queues, pending controls, goals, background terminals and the Hub's pending input.
+It fences new Hub sends, stops its own private engine, then publishes inactivity
+(not archive). New sends during that short fence retain their drafts. Unknown
+state or a disconnected Hub blocks automatic release. Scheduled/uncertain input
+also blocks it. Desktop can then resume the same native thread. This temporary
+execution does not admit terminal attachments, `/new`, or forks; ordinary
+terminal-created/shared executions keep their existing lifetime and siblings.
+Existing live executions are not hot-migrated. Web and the personal Android
+build offer the explicit confirmation; older installed APKs need upgrading.
+
 - Cold resume accepts root threads only. To revisit a child agent, resume its
   parent HAPI session; HAPI does not independently start a child execution.
 - Codex permission modes are `default`, `read-only`, `autoReview`, and

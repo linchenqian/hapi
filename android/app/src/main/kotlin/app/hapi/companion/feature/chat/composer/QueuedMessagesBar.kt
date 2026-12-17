@@ -50,15 +50,14 @@ fun QueuedMessagesBar(
             .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(
-            text = if (rows.size == 1) {
-                stringResource(R.string.chat_queued_one)
-            } else {
-                stringResource(R.string.chat_queued_many, rows.size)
-            },
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.hapi.hint,
-        )
+        if (rows.size > 1 || (!rows.single().indeterminate && rows.single().scheduledAt == null)) {
+            Text(
+                text = if (rows.size == 1) stringResource(R.string.chat_queued_one)
+                    else stringResource(R.string.chat_queued_many, rows.size),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.hapi.hint,
+            )
+        }
         Column(
             modifier = Modifier
                 .heightIn(max = 160.dp)
@@ -98,9 +97,9 @@ private fun QueuedRow(
                 )
                 if (row.indeterminate) {
                     Text(
-                        text = "Delivery outcome unknown",
+                        text = stringResource(R.string.chat_delivery_unknown),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = MaterialTheme.colorScheme.tertiary,
                     )
                 }
                 row.scheduledAt?.let { scheduledAt ->
@@ -115,7 +114,7 @@ private fun QueuedRow(
                 }
             }
             if (row.indeterminate) {
-                TextButton(onClick = { onRetry(row.id) }, enabled = row.canAct) { Text("Retry") }
+                TextButton(onClick = { onRetry(row.id) }, enabled = row.canAct) { Text(stringResource(R.string.chat_retry)) }
             } else if (row.canSteer) {
                 TextButton(onClick = { onSteer(row.id) }) { Text(stringResource(R.string.chat_queued_steer)) }
             }

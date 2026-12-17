@@ -5,6 +5,44 @@ import { codexPlanProposalId } from './plan';
 import { extractNotifySummary } from '@hapi/protocol/messages';
 
 describe('shared history projection', () => {
+    it('accepts early user start without losing later text or repeating the ACK', async () => {
+        const user = vi.fn(); const committed = vi.fn(async () => {});
+        const session = { getMetadata: () => ({}), sendUserMessage: user, updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+        const projection = new SharedCodexProjection(session, 'thread', committed);
+        const item = { type: 'userMessage', id: 'item', clientUserMessageId: 'local' };
+        const params = { threadId: 'thread', turnId: 'turn', item };
+        await projection.notification('item/started', params);
+        expect(user).not.toHaveBeenCalled();
+        await projection.notification('item/completed', { ...params, item: { ...item, content: [{ type: 'text', text: 'later' }] } });
+        expect(user).toHaveBeenCalledWith('later', undefined, 'local');
+        expect(committed).toHaveBeenCalledOnce();
+    });
+    it('projects each user input once per connection and batches history metadata', async () => {
+        const user = vi.fn(); const committed = vi.fn(async () => {});
+        let metadata = {};
+        const updateMetadata = vi.fn(fn => { metadata = fn(metadata); });
+        const session = { getMetadata: () => metadata, sendUserMessage: user, updateMetadata } as unknown as ApiSessionClient;
+        const projection = new SharedCodexProjection(session, 'thread', committed);
+        const item = (id: string) => ({ id, type: 'userMessage', clientId: id, content: [{ type: 'text', text: id }] });
+        const snapshot = { turns: [
+            { id: 't1', status: 'completed', items: [item('first'), item('steered')] },
+            { id: 't2', status: 'completed', items: [item('second')] }
+        ] };
+        await projection.history(snapshot);
+        await projection.history(snapshot);
+        expect(committed).toHaveBeenCalledTimes(3);
+        expect(user).toHaveBeenCalledTimes(3);
+        expect(updateMetadata).toHaveBeenCalledOnce();
+        expect(metadata).toMatchObject({
+            conversationHistoryTurns: { first: 't1', steered: 't1', second: 't2' },
+            conversationHistoryPoints: { first: true, second: true }
+        });
+        projection.reset();
+        await projection.history(snapshot);
+        expect(committed).toHaveBeenCalledTimes(6);
+        expect(user).toHaveBeenCalledTimes(6);
+        expect(updateMetadata).toHaveBeenCalledOnce();
+    });
     it.each([undefined, 'root'])('projects command outcomes for live output and replay (parent: %s)', async parentThreadId => {
         const send = vi.fn();
         const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;

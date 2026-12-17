@@ -4,7 +4,7 @@ import { dirname } from 'node:path'
 
 import { MachineStore } from './machineStore'
 import { MessageStore } from './messageStore'
-import { addMessage } from './messages'
+import { addMessage, transitionMessagesDeliveryState } from './messages'
 import { clearCachedStatements } from './statementCache'
 import { backfillLastUserMessageAt } from './sessionUserActivity'
 import type { StoredMessage } from './types'
@@ -176,38 +176,17 @@ export class Store {
         localIds: string[],
         state: 'queued' | 'dispatching' | 'indeterminate',
         namespace: string
-    ): boolean {
+    ): string[] {
         return this.db.transaction(() => {
-            const changes = this.messages.setMessagesDeliveryState(sessionId, localIds, state)
-            const now = Date.now()
-            if (changes > 0) {
-                this.sessions.touchSessionUpdatedAt(sessionId, now, namespace)
+            const changed = transitionMessagesDeliveryState(this.db, sessionId, localIds, state)
+            if (changed.length > 0) {
+                this.sessions.touchSessionUpdatedAt(sessionId, Date.now(), namespace)
             }
             const session = this.sessions.getSessionByNamespace(sessionId, namespace)
             if (!session) {
                 throw new Error('session not found after steer delivery transition')
             }
-            return changes > 0
-        })()
-    }
-
-    /** Persist an ambiguous agent steer without stamping it delivered. */
-    recordMessagesIndeterminate(
-        sessionId: string,
-        localIds: string[],
-        namespace: string
-    ): number {
-        return this.db.transaction(() => {
-            const changes = this.messages.markMessagesIndeterminate(sessionId, localIds)
-            const now = Date.now()
-            if (changes > 0) {
-                this.sessions.touchSessionUpdatedAt(sessionId, now, namespace)
-            }
-            const session = this.sessions.getSessionByNamespace(sessionId, namespace)
-            if (!session) {
-                throw new Error('session not found after indeterminate transition')
-            }
-            return session.updatedAt
+            return changed
         })()
     }
 

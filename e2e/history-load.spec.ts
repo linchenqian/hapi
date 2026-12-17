@@ -662,7 +662,8 @@ test('scroll events cannot bypass backoff before an epoch-reset stop', async ({ 
         viewport.dispatchEvent(new Event('scroll'))
     })
     await page.clock.runFor(250)
-    await expect(page.getByText('fixture: forced before-page failure')).toBeVisible()
+    await expect(page.getByRole('status').filter({ hasText: 'Some messages could not be loaded' })).toBeVisible()
+    await expect(page.getByText('fixture: forced before-page failure')).toHaveCount(0)
 
     // Programmatic/browser scroll signals during backoff must not start an
     // immediate second request.

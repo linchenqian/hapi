@@ -27,6 +27,7 @@ import { planImplementationMessageId, planProposalForItem, planProposalForTurn }
 type RuntimeSettings = NonNullable<Parameters<ApiSessionClient['keepAlive']>[2]>;
 export type RootHost = {
     directory: string; generation: string; endpoint: string; token?: string;
+    desktopLease?: boolean;
     settingsFor(threadId: string): Record<string, unknown> | undefined;
     create(method: 'thread/start' | 'thread/fork', params: Record<string, unknown>, parent?: SharedCodexRoot): Promise<SharedCodexRoot>;
     end(root: SharedCodexRoot, nativeArchive?: boolean): Promise<void>;
@@ -71,6 +72,9 @@ export class SharedCodexRoot {
     private stopping = false;
     private closing?: Promise<void>;
     private readonly controls = new Set<Promise<unknown>>();
+    private activityRevision = 0;
+    private lastActivity = Date.now();
+    private pendingInput = 0;
     private reconnecting = false;
     private settings: RuntimeSettings = {};
     private settingsNative: Record<string, unknown> = {};
@@ -83,6 +87,9 @@ export class SharedCodexRoot {
         this.session = bootstrap.session;
         this.client = new CodexAppServerClient({ endpoint: host.endpoint, token: host.token, cwd: bootstrap.workingDirectory });
         this.client.setNotificationHandler((method, params) => {
+            if (record(params).threadId || record(record(params).thread).id) {
+                this.activityRevision++; this.lastActivity = Date.now();
+            }
             if (method === 'serverRequest/resolved') {
                 this.permissions?.resolved(string(record(params).threadId) ?? '', record(params).requestId); return;
             }
@@ -118,6 +125,7 @@ export class SharedCodexRoot {
         });
         this.client.setTransportAbandonedHandler(() => { void this.reconnect(); });
         this.session.onUserMessage((message, localId) => {
+            this.activityRevision++; this.lastActivity = Date.now(); this.pendingInput++;
             this.work = this.work.catch(() => {}).then(async () => {
                 await this.bound;
                 if (this.closed || this.stopping) return;
@@ -126,7 +134,8 @@ export class SharedCodexRoot {
                 const resolved = text.trim().startsWith('/') ? await this.queue.command(id, () => this.command(text)) : text;
                 if (resolved === null) { this.session.emitMessagesConsumed([id], { clearQueuedThinkingGrace: true }); return; }
                 await this.queue.enqueue(id, buildUserInputFromMessage(resolved), this.interrupted);
-            }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`));
+            }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`))
+                .finally(() => { this.pendingInput--; this.lastActivity = Date.now(); });
         });
         this.session.onCancelQueuedMessage(async id => { await this.bound; return this.stopping ? 'indeterminate' : this.queue.cancel(id); });
         // Absence from history is NOT proof an uncertain mutation failed.
@@ -159,6 +168,7 @@ export class SharedCodexRoot {
         this.client.setServerRequestHandler(request => { void this.receiveRequest(request); });
     }
     private async receiveRequest(request: { id: string | number; method: string; params: unknown }): Promise<void> {
+        this.activityRevision++; this.lastActivity = Date.now();
         await this.bound;
         if (this.closed || this.stopping) return;
         const threadId = string(record(request.params).threadId);
@@ -203,10 +213,10 @@ export class SharedCodexRoot {
         await this.queue.load();
         this.projection = new SharedCodexProjection(this.session, threadId, id => this.queue.committed(id));
         this.session.updateMetadata(metadata => ({ ...metadata, codexSessionId: threadId, capabilities: {
-            ...metadata.capabilities, concurrentClients: true, terminal: true,
+            ...metadata.capabilities, concurrentClients: true, terminal: !this.host.desktopLease,
             // In-place rewind needs a native + hub commit barrier. Do not
             // advertise a destructive operation we cannot make atomic yet.
-            conversationHistory: { forkCurrent: true, forkAtMessage: true, rewindToMessage: false }
+            conversationHistory: { forkCurrent: !this.host.desktopLease, forkAtMessage: !this.host.desktopLease, rewindToMessage: false }
         } }));
         this.session.updateAgentState(state => ({ ...state, controlledByUser: false, startingMode: undefined, codexPlanProposalId: null, codexCompactionPendingMessageIds: [], requests: {},
             completedRequests: { ...state.completedRequests, ...Object.fromEntries(Object.entries(state.requests ?? {}).map(([id, request]) =>
@@ -504,8 +514,9 @@ export class SharedCodexRoot {
         const rpc = { registerHandler: (method: string, handler: (raw: unknown) => Promise<unknown>) => {
             this.session.rpcHandlerManager.registerHandler(method, async (raw: unknown) => {
                 if (this.stopping) throw new Error('Codex execution is stopping; resume when inactive');
+                this.activityRevision++; this.lastActivity = Date.now();
                 const pending = handler(raw); this.controls.add(pending);
-                try { return await pending; } finally { this.controls.delete(pending); }
+                try { return await pending; } finally { this.controls.delete(pending); this.lastActivity = Date.now(); }
             });
         } };
         rpc.registerHandler(RPC_METHODS.ListCodexModels, async raw => {
@@ -621,6 +632,48 @@ export class SharedCodexRoot {
         if (slash.message) this.notice(slash.message);
         return slash.kind === 'replace' ? slash.text : null;
     }
+    private desktopIdle(graceMs: number): boolean {
+        return !this.closed && !this.stopping && !this.reconnecting && !this.refreshing && this.client.isInitialized()
+            && !this.currentTurn && !this.pendingInput && !this.controls.size && !this.permissions.hasPending()
+            && !this.queue.hasUnsettled() && Date.now() - this.lastActivity >= graceMs;
+    }
+
+    /** Called only by a dedicated, single-root Runner execution. Fail closed on
+     * unknown native state, Hub outage, pending input, goals or background jobs. */
+    async sealDesktopIdleRelease(graceMs = 30_000): Promise<boolean> {
+        if (!this.desktopIdle(graceMs)) return false;
+        const revision = this.activityRevision;
+        await this.notifications; await this.work;
+        await this.queue.reconcile();
+        const loaded = record(await this.client.request('thread/loaded/list', { limit: 128 }));
+        if (!Array.isArray(loaded.data) || loaded.nextCursor || !loaded.data.includes(this.threadId)) return false;
+        for (const id of loaded.data) {
+            if (typeof id !== 'string' || !await this.ownsThread(id)) return false;
+            const thread = record(record(await this.client.request('thread/read', { threadId: id, includeTurns: false })).thread);
+            if (record(thread.status).type !== 'idle') return false;
+            const queue = record(await this.client.request('thread/queue/list', { threadId: id, limit: 1 }));
+            if (!Array.isArray(queue.data) || queue.data.length || queue.nextCursor) return false;
+            const goal = record(await this.client.request('thread/goal/get', { threadId: id }));
+            if (goal.goal != null && !['paused', 'complete'].includes(String(record(goal.goal).status))) return false;
+            const terminals = record(await this.client.request('thread/backgroundTerminals/list', { threadId: id, limit: 1 }));
+            if (!Array.isArray(terminals.data) || terminals.data.length || terminals.nextCursor) return false;
+        }
+        await this.session.flush();
+        if (revision !== this.activityRevision || !this.desktopIdle(graceMs)) return false;
+        const marker = this.bootstrap.metadata.hostStartMarker;
+        if (!marker) return false;
+        const proof = { id: randomUUID(), pid: process.pid, marker };
+        const allowed = await this.bootstrap.api.desktopIdleRelease(this.session.sessionId, proof);
+        if (!allowed) return false;
+        if (revision !== this.activityRevision || !this.desktopIdle(graceMs)) {
+            await this.bootstrap.api.desktopIdleRelease(this.session.sessionId, { ...proof, cancel: true });
+            return false;
+        }
+        // No await between this final revision check and closing admission.
+        this.stopAccepting();
+        return true;
+    }
+
     stopAccepting(): void {
         this.stopping = true; this.ready();
         this.publishSteering();
@@ -634,14 +687,14 @@ export class SharedCodexRoot {
         // Capture any dequeue/turn that won the race with native deletion.
         if (this.threadId && this.client.isInitialized()) await this.refresh();
     }
-    close(archived: boolean): Promise<void> {
+    close(archived: boolean, idleHandoff = false): Promise<void> {
         return this.closing ??= (async () => {
             this.stopAccepting(); this.closed = true; clearInterval(this.heartbeat);
             this.permissions?.close();
             await this.client.disconnect(); await this.notifications; await this.queue?.flush(); this.bridge?.server.stop();
             if (archived) this.session.updateMetadata(metadata => ({ ...metadata, lifecycleState: 'archived', lifecycleStateSince: Date.now() }));
             // Inactive is resumable; uploads referenced by pending input must survive.
-            this.session.sendSessionDeath(undefined, { preserveUploads: !archived });
+            this.session.sendSessionDeath(idleHandoff ? 'handoff' : undefined, { preserveUploads: !archived });
             await this.session.flush(); this.session.close();
         })();
     }
